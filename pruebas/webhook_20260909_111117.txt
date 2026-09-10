@@ -1,0 +1,14 @@
+BipWay - Resultado: Webhook
+Fecha: 2026-09-09 11:11:17
+==================================================
+
+Total: 2 | Pasaron: 2 | Fallaron: 0 | Estado: TODAS PASARON
+Tiempo: 0.00s
+
+==================================================
+DETALLE
+==================================================
+  Todos los tests pasaron correctamente.
+
+==================================================
+Generado automaticamente por BipWay Test Suite

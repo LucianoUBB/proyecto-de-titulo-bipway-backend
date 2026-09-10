@@ -1,0 +1,583 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "BipWay API",
+    "description": "API para el sistema de recaudo y billetera digital BipWay",
+    "version": "2.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://localhost:5000"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    }
+  },
+  "paths": {
+    "/api/login": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Iniciar sesión con RUT",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "rut"
+                ],
+                "properties": {
+                  "rut": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Token JWT"
+          },
+          "404": {
+            "description": "No encontrado"
+          }
+        }
+      }
+    },
+    "/api/usuario": {
+      "post": {
+        "tags": [
+          "Usuarios"
+        ],
+        "summary": "Registrar nuevo usuario",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "rut"
+                ],
+                "properties": {
+                  "rut": {
+                    "type": "string"
+                  },
+                  "nombre": {
+                    "type": "string"
+                  },
+                  "saldo": {
+                    "type": "number"
+                  },
+                  "email": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Creado"
+          },
+          "409": {
+            "description": "Ya existe"
+          }
+        }
+      }
+    },
+    "/api/usuario/{rut}": {
+      "get": {
+        "tags": [
+          "Usuarios"
+        ],
+        "summary": "Obtener datos de usuario",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "rut",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "No autenticado"
+          }
+        }
+      }
+    },
+    "/api/saldo": {
+      "get": {
+        "tags": [
+          "Saldo"
+        ],
+        "summary": "Obtener saldo del usuario",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Saldo"
+          }
+        }
+      }
+    },
+    "/api/recarga/iniciar": {
+      "post": {
+        "tags": [
+          "Recargas"
+        ],
+        "summary": "Iniciar recarga con Fintoc",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "monto"
+                ],
+                "properties": {
+                  "monto": {
+                    "type": "number"
+                  },
+                  "receptor_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Link de pago"
+          }
+        }
+      }
+    },
+    "/api/recarga/verificar/{payment_id}": {
+      "get": {
+        "tags": [
+          "Recargas"
+        ],
+        "summary": "Verificar estado de pago",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "payment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Estado"
+          }
+        }
+      }
+    },
+    "/api/recarga/historial": {
+      "get": {
+        "tags": [
+          "Recargas"
+        ],
+        "summary": "Historial de recargas",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lista"
+          }
+        }
+      }
+    },
+    "/api/viaje/subida": {
+      "post": {
+        "tags": [
+          "Viajes"
+        ],
+        "summary": "Registrar subida al bus (escaneo QR)",
+        "description": "El pasajero escanea el QR del bus. Flutter envía el token QR + GPS. La API detecta el tramo y crea el viaje.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "token_qr",
+                  "latitud",
+                  "longitud"
+                ],
+                "properties": {
+                  "token_qr": {
+                    "type": "string",
+                    "description": "Token QR escaneado del bus",
+                    "example": "BUS_001|5|1719000000"
+                  },
+                  "latitud": {
+                    "type": "number",
+                    "description": "GPS latitud actual"
+                  },
+                  "longitud": {
+                    "type": "number",
+                    "description": "GPS longitud actual"
+                  },
+                  "id_bus": {
+                    "type": "string",
+                    "description": "ID del bus (opcional, se valida contra QR)"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Subida registrada con tramo detectado"
+          },
+          "409": {
+            "description": "Ya tiene viaje activo"
+          },
+          "400": {
+            "description": "QR inválido o expirado"
+          }
+        }
+      }
+    },
+    "/api/viaje/bajada": {
+      "post": {
+        "tags": [
+          "Viajes"
+        ],
+        "summary": "Registrar bajada del bus (escaneo QR)",
+        "description": "El pasajero escanea QR al bajar. La API calcula tramos recorridos y tarifa dinámica.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "latitud",
+                  "longitud"
+                ],
+                "properties": {
+                  "viaje_id": {
+                    "type": "integer",
+                    "description": "ID del viaje (opcional, busca activo si no se envía)"
+                  },
+                  "token_qr": {
+                    "type": "string",
+                    "description": "Token QR al bajar (opcional)"
+                  },
+                  "latitud": {
+                    "type": "number"
+                  },
+                  "longitud": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Viaje completado con tarifa calculada"
+          },
+          "400": {
+            "description": "Saldo insuficiente"
+          },
+          "404": {
+            "description": "No hay viaje activo"
+          }
+        }
+      }
+    },
+    "/api/viaje/activo": {
+      "get": {
+        "tags": [
+          "Viajes"
+        ],
+        "summary": "Ver viaje activo del usuario",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Viaje activo o mensaje"
+          }
+        }
+      }
+    },
+    "/api/viaje/historial": {
+      "get": {
+        "tags": [
+          "Viajes"
+        ],
+        "summary": "Historial de viajes del usuario",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limite",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lista de viajes"
+          }
+        }
+      }
+    },
+    "/api/chofer/jornada/iniciar": {
+      "post": {
+        "tags": [
+          "Chofer"
+        ],
+        "summary": "Iniciar jornada de chofer",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "id_bus"
+                ],
+                "properties": {
+                  "id_bus": {
+                    "type": "string",
+                    "example": "BUS_001"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Jornada iniciada"
+          }
+        }
+      }
+    },
+    "/api/chofer/jornada/cerrar": {
+      "post": {
+        "tags": [
+          "Chofer"
+        ],
+        "summary": "Cerrar jornada de chofer",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Informe de recaudación"
+          }
+        }
+      }
+    },
+    "/api/chofer/jornada/actual": {
+      "get": {
+        "tags": [
+          "Chofer"
+        ],
+        "summary": "Ver estado de la jornada actual",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Estado de jornada"
+          }
+        }
+      }
+    },
+    "/api/webhook/fintoc": {
+      "post": {
+        "tags": [
+          "Webhook"
+        ],
+        "summary": "Webhook de Fintoc (público)",
+        "responses": {
+          "200": {
+            "description": "Procesado"
+          }
+        }
+      }
+    },
+    "/api/sync/subir": {
+      "post": {
+        "tags": [
+          "Sync"
+        ],
+        "summary": "Sincronizar subidas offline",
+        "description": "Envia transacciones de subida pendientes cuando se recupera la conexion",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "transacciones"
+                ],
+                "properties": {
+                  "transacciones": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "tipo": {
+                          "type": "string"
+                        },
+                        "datos": {
+                          "type": "object"
+                        },
+                        "timestamp_dispositivo": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado de sincronizacion"
+          }
+        }
+      }
+    },
+    "/api/sync/bajar": {
+      "post": {
+        "tags": [
+          "Sync"
+        ],
+        "summary": "Sincronizar bajas offline",
+        "description": "Envia transacciones de bajada pendientes cuando se recupera la conexion",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "transacciones"
+                ],
+                "properties": {
+                  "transacciones": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "tipo": {
+                          "type": "string"
+                        },
+                        "datos": {
+                          "type": "object"
+                        },
+                        "timestamp_dispositivo": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado de sincronizacion"
+          }
+        }
+      }
+    }
+  }
+}

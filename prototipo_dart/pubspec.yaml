@@ -1,0 +1,8 @@
+name: prototipo_ruta
+description: Proyecto de visualización de nodos N-59-Q.
+version: 1.0.0
+environment:
+  sdk: ^3.0.0
+
+dev_dependencies:
+  test: ^1.24.0

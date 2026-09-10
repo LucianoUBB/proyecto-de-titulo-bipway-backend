@@ -1,0 +1,65 @@
+=== TEST 1: Login Admin ===
+  [PASS] Login admin
+
+=== TEST 2: Login Pasajero ===
+  [PASS] Login pasajero
+
+=== TEST 3: Login Chofer ===
+  [PASS] Login chofer
+
+=== TEST 4: Estadisticas Usuario ===
+  [PASS] Estadisticas
+  viajes_totales=0, tramos_totales=0
+
+=== TEST 5: Estado Tablet ===
+  [PASS] Estado tablet
+  direccion=IDA, jornada=False
+
+=== TEST 6: Iniciar Jornada Tablet ===
+  [PASS] Iniciar jornada
+  mensaje=Jornada iniciada en dirección IDA
+
+=== TEST 7: Detectar Direccion (tramo 500 = IDA) ===
+  [PASS] Detectar IDA
+  direccion=IDA
+
+=== TEST 8: Detectar Direccion (tramo 1000 = VUELTA) ===
+  [FAIL] Detectar VUELTA
+  direccion=IDA
+
+=== TEST 9: Generar QR Comprimido ===
+  [PASS] Generar QR
+  QR=B001|1|I|T1782847225
+
+=== TEST 10: Validar QR Comprimido ===
+  [PASS] Validar QR
+  bus=BUS_001, ruta=1, dir=IDA
+
+=== TEST 11: Cambiar Direccion a VUELTA ===
+  [PASS] Cambiar a VUELTA
+  direccion=VUELTA
+
+=== TEST 12: Desactivar Auto-Detect ===
+  [PASS] Auto-detect off
+  auto_detect=False
+
+=== TEST 13: Activar Auto-Detect ===
+  [PASS] Auto-detect on
+  auto_detect=True
+
+=== TEST 14: Cerrar Jornada Tablet ===
+  [PASS] Cerrar jornada
+  mensaje=Jornada cerrada
+
+=== TEST 15: Ejecutar Limpieza (admin) ===
+  [PASS] Limpieza admin
+  resultado={"antiguas_eliminadas": 0, "auditoria_eliminada": 0, "sync_eliminadas": 0}
+
+=== TEST 16: Verificar Estado Post-Cierre ===
+  [PASS] Jornada cerrada
+  [PASS] Direccion reset
+  jornada_activa=False, dir=IDA
+
+==================================================
+RESULTADO: 16 passed, 1 failed de 17 total
+==================================================

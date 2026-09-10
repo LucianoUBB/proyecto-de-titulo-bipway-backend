@@ -1,0 +1,18 @@
+BipWay - Reporte Consolidado de Pruebas Unitarias
+Fecha: 2026-09-09 15:11:52
+Categorias ejecutadas: 2
+============================================================
+
+Total:    11
+Pasaron:  11
+Fallaron: 0
+Tiempo:   5.9s
+Estado:   TODAS PASARON
+
+============================================================
+DETALLE POR CATEGORIA
+============================================================
+  Todos los tests pasaron correctamente.
+
+============================================================
+Archivos de resultados individuales guardados en: backend/pruebas/
