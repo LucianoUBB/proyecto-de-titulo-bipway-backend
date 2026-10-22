@@ -1,9 +1,10 @@
 import sqlite3
 import logging
+import time
 from datetime import datetime
 from typing import Optional
 
-from config import DATABASE_PATH
+from config import DATABASE_PATH, ahora_cl, LIMITE_DEUDA
 from models import (
     EstadoPago, Recarga, Usuario, Billetera, Personal,
     Bus, Ruta, Recorrido, ViajeUsuario, Tarifa, Transaccion,
@@ -35,6 +36,7 @@ class BaseDatos:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS usuarios (
                 rut TEXT PRIMARY KEY,
+                user_id INTEGER,
                 nombre TEXT NOT NULL,
                 email TEXT,
                 telefono TEXT,
@@ -46,6 +48,31 @@ class BaseDatos:
                 activo INTEGER DEFAULT 1
             )
         """)
+
+        # Migracion: agregar user_id si la tabla ya existia sin esa columna
+        cursor.execute("PRAGMA table_info(usuarios)")
+        columnas_usuarios = [col["name"] for col in cursor.fetchall()]
+        if "user_id" not in columnas_usuarios:
+            cursor.execute("ALTER TABLE usuarios ADD COLUMN user_id INTEGER")
+            cursor.execute("SELECT rut FROM usuarios ORDER BY rowid")
+            for i, fila in enumerate(cursor.fetchall(), 1):
+                cursor.execute("UPDATE usuarios SET user_id = ? WHERE rut = ?", (i, fila[0]))
+        # Crear indice unico en user_id
+        cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_user_id ON usuarios(user_id)")
+
+        # Migracion: campos de verificacion de email
+        cursor.execute("PRAGMA table_info(usuarios)")
+        columnas_usuarios = [col["name"] for col in cursor.fetchall()]
+        if "verificado" not in columnas_usuarios:
+            cursor.execute("ALTER TABLE usuarios ADD COLUMN verificado INTEGER DEFAULT 0")
+        if "email_verificacion_token" not in columnas_usuarios:
+            cursor.execute("ALTER TABLE usuarios ADD COLUMN email_verificacion_token TEXT")
+        if "email_verificacion_expira" not in columnas_usuarios:
+            cursor.execute("ALTER TABLE usuarios ADD COLUMN email_verificacion_expira TEXT")
+
+        # Migracion: session_id multi-device (login nuevo echa al anterior)
+        if "session_id" not in columnas_usuarios:
+            cursor.execute("ALTER TABLE usuarios ADD COLUMN session_id TEXT")
 
         # --- BILLETERA (MER 3.0) ---
         cursor.execute("""
@@ -76,6 +103,7 @@ class BaseDatos:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS personal (
                 rut TEXT PRIMARY KEY,
+                user_id INTEGER,
                 nombre TEXT NOT NULL,
                 email TEXT,
                 telefono TEXT,
@@ -83,9 +111,32 @@ class BaseDatos:
                 sexo TEXT,
                 password_hash TEXT,
                 jornada TEXT,
-                rol TEXT NOT NULL DEFAULT 'chofer'
+                rol TEXT NOT NULL DEFAULT 'chofer',
+                ultima_presencia TEXT,
+                session_id TEXT,
+                activo INTEGER DEFAULT 1
             )
         """)
+
+        # Migracion: agregar user_id si la tabla ya existia sin esa columna
+        cursor.execute("PRAGMA table_info(personal)")
+        columnas_personal = [col["name"] for col in cursor.fetchall()]
+        if "user_id" not in columnas_personal:
+            cursor.execute("ALTER TABLE personal ADD COLUMN user_id INTEGER")
+            cursor.execute("SELECT rut FROM personal ORDER BY rowid")
+            for i, fila in enumerate(cursor.fetchall(), 1):
+                cursor.execute("UPDATE personal SET user_id = ? WHERE rut = ?", (i, fila[0]))
+        # Crear indice unico en user_id
+        cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_personal_user_id ON personal(user_id)")
+        # Migracion: presencia de choferes (heartbeat para panel admin)
+        if "ultima_presencia" not in columnas_personal:
+            cursor.execute("ALTER TABLE personal ADD COLUMN ultima_presencia TEXT")
+        # Migracion: session_id multi-device (choferes)
+        if "session_id" not in columnas_personal:
+            cursor.execute("ALTER TABLE personal ADD COLUMN session_id TEXT")
+        # Migracion: soft-delete de choferes (deshabilitar en vez de eliminar)
+        if "activo" not in columnas_personal:
+            cursor.execute("ALTER TABLE personal ADD COLUMN activo INTEGER DEFAULT 1")
 
         # --- BUS (MER 3.0) ---
         cursor.execute("""
@@ -105,6 +156,9 @@ class BaseDatos:
                 origen TEXT,
                 destino TEXT,
                 tarifa_maxima REAL DEFAULT 0.0,
+                km_total REAL DEFAULT 0.0,
+                punto_medio INTEGER DEFAULT 0,
+                version INTEGER DEFAULT 1,
                 activa INTEGER DEFAULT 1
             )
         """)
@@ -139,6 +193,7 @@ class BaseDatos:
                 sexo_usuario TEXT DEFAULT '',
                 estado TEXT DEFAULT 'en_curso',
                 nodos_recorridos INTEGER DEFAULT 1,
+                monto_cobrado_subida REAL DEFAULT 0.0,
                 FOREIGN KEY (rut_usuario) REFERENCES usuarios(rut),
                 FOREIGN KEY (id_ruta) REFERENCES rutas(id)
             )
@@ -149,6 +204,31 @@ class BaseDatos:
         columnas = [col["name"] for col in cursor.fetchall()]
         if "nodos_recorridos" not in columnas:
             cursor.execute("ALTER TABLE viajes ADD COLUMN nodos_recorridos INTEGER DEFAULT 1")
+
+        # Migracion: agregar bus_id para asociar viajes a buses especificos
+        if "bus_id" not in columnas:
+            cursor.execute("ALTER TABLE viajes ADD COLUMN bus_id INTEGER DEFAULT NULL")
+
+        # Migracion: monto cobrado en subida (tarifa minima al abordar)
+        if "monto_cobrado_subida" not in columnas:
+            cursor.execute("ALTER TABLE viajes ADD COLUMN monto_cobrado_subida REAL DEFAULT 0.0")
+
+        # --- MIGRACIÓN: contador_deudas en billetera (deprecated, columna histórica) ---
+        try:
+            cursor.execute("ALTER TABLE billetera ADD COLUMN contador_deudas INTEGER DEFAULT 0")
+        except Exception:
+            pass  # Columna ya existe
+
+        # --- MIGRACIÓN: suspension_deuda (tope de deuda 12.000) ---
+        try:
+            cursor.execute("ALTER TABLE billetera ADD COLUMN suspension_deuda INTEGER DEFAULT 0")
+        except Exception:
+            pass  # Columna ya existe
+        # Backfill: usuarios que ya exceden el tope quedan suspendidos
+        cursor.execute(
+            "UPDATE billetera SET suspension_deuda = 1 WHERE COALESCE(saldo, 0) < ? AND COALESCE(suspension_deuda, 0) = 0",
+            (-LIMITE_DEUDA,),
+        )
 
         # --- TARIFA (MER 3.0) ---
         cursor.execute("""
@@ -190,6 +270,7 @@ class BaseDatos:
                 latitud REAL NOT NULL,
                 longitud REAL NOT NULL,
                 orden INTEGER,
+                tipo TEXT DEFAULT 'abierto',
                 FOREIGN KEY (ruta_id) REFERENCES rutas(id)
             )
         """)
@@ -201,6 +282,7 @@ class BaseDatos:
                 chofer_rut TEXT NOT NULL,
                 bus_id INTEGER NOT NULL,
                 ruta_id INTEGER,
+                direccion TEXT,
                 fecha_inicio TEXT NOT NULL,
                 fecha_fin TEXT,
                 recaudacion_total REAL DEFAULT 0.0,
@@ -210,6 +292,11 @@ class BaseDatos:
                 FOREIGN KEY (ruta_id) REFERENCES rutas(id)
             )
         """)
+        # Migracion: sentido de la jornada (IDA/VUELTA) para panel admin
+        cursor.execute("PRAGMA table_info(jornadas)")
+        columnas_jornadas = [col["name"] for col in cursor.fetchall()]
+        if "direccion" not in columnas_jornadas:
+            cursor.execute("ALTER TABLE jornadas ADD COLUMN direccion TEXT")
 
         # --- AUDIT_LOG (auxiliar, no en MER) ---
         cursor.execute("""
@@ -240,6 +327,20 @@ class BaseDatos:
             )
         """)
 
+        # --- LOGIN_ATTEMPTS (brute-force protection, persistente) ---
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                identifier TEXT PRIMARY KEY,
+                attempts INTEGER DEFAULT 0,
+                locked_until REAL DEFAULT NULL,
+                last_attempt_at REAL DEFAULT NULL
+            )
+        """)
+        # Limpiar registros expirados al iniciar
+        cursor.execute("""
+            DELETE FROM login_attempts
+            WHERE locked_until IS NOT NULL AND locked_until < ?
+        """, (time.time(),))
         self._conexion.commit()
 
     # =====================================================
@@ -258,13 +359,17 @@ class BaseDatos:
             cursor.execute(
                 """INSERT INTO usuarios
                    (rut, nombre, email, telefono, fecha_de_registro,
-                    fecha_nacimiento, sexo, password_hash, tipo_usuario, activo)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    fecha_nacimiento, sexo, password_hash, tipo_usuario, activo, verificado,
+                    email_verificacion_token, email_verificacion_expira)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     usuario.rut, usuario.nombre, usuario.email,
-                    usuario.telefono, datetime.now().isoformat(),
+                    usuario.telefono, ahora_cl().isoformat(),
                     usuario.fecha_nacimiento, usuario.sexo,
                     usuario.password_hash, usuario.tipo_usuario, 1,
+                    getattr(usuario, 'verificado', 0),
+                    getattr(usuario, 'email_verificacion_token', None),
+                    getattr(usuario, 'email_verificacion_expira', None),
                 ),
             )
             self._conexion.commit()
@@ -284,6 +389,73 @@ class BaseDatos:
         self._conexion.commit()
         return cursor.rowcount > 0
 
+    # ---- Verificacion de email ----
+
+    def setear_token_verificacion(self, rut: str, token: str, expira: str) -> bool:
+        cursor = self._conexion.cursor()
+        cursor.execute(
+            "UPDATE usuarios SET email_verificacion_token = ?, email_verificacion_expira = ? WHERE rut = ?",
+            (token, expira, rut),
+        )
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
+    def verificar_usuario_por_token(self, token: str) -> Optional[str]:
+        cursor = self._conexion.cursor()
+        cursor.execute(
+            """SELECT rut FROM usuarios
+               WHERE email_verificacion_token = ?
+               AND email_verificacion_expira > datetime('now')""",
+            (token,),
+        )
+        fila = cursor.fetchone()
+        if not fila:
+            return None
+        rut = fila["rut"]
+        cursor.execute(
+            "UPDATE usuarios SET verificado = 1, email_verificacion_token = NULL, email_verificacion_expira = NULL WHERE rut = ?",
+            (rut,),
+        )
+        self._conexion.commit()
+        return rut
+
+    def esta_verificado(self, rut: str) -> bool:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT verificado FROM usuarios WHERE rut = ?", (rut,))
+        fila = cursor.fetchone()
+        return bool(fila and fila["verificado"])
+
+    def esta_verificado_por_email(self, email: str) -> bool:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT verificado FROM usuarios WHERE email = ?", (email,))
+        fila = cursor.fetchone()
+        return bool(fila and fila["verificado"])
+
+    def reactivar_por_token(self, token: str) -> Optional[str]:
+        cursor = self._conexion.cursor()
+        cursor.execute(
+            """SELECT rut FROM usuarios
+               WHERE email_verificacion_token = ?
+               AND email_verificacion_expira > datetime('now')""",
+            (token,),
+        )
+        fila = cursor.fetchone()
+        if not fila:
+            return None
+        rut = fila["rut"]
+        cursor.execute(
+            "UPDATE usuarios SET activo = 1, email_verificacion_token = NULL, email_verificacion_expira = NULL WHERE rut = ?",
+            (rut,),
+        )
+        self._conexion.commit()
+        return rut
+
+    def suspender_cuenta(self, rut: str) -> bool:
+        cursor = self._conexion.cursor()
+        cursor.execute("UPDATE usuarios SET activo = 0 WHERE rut = ?", (rut,))
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
     def es_chofer(self, rut: str) -> bool:
         u = self.obtener_usuario_por_rut(rut)
         if u and u.get("tipo_usuario") == "chofer":
@@ -297,6 +469,116 @@ class BaseDatos:
             return True
         p = self.obtener_personal(rut)
         return p is not None and p.rol == "admin"
+
+    # =====================================================
+    # USER ID RESOLUTION
+    # =====================================================
+
+    def obtener_usuario_por_id(self, user_id: int) -> Optional[Usuario]:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT * FROM usuarios WHERE user_id = ?", (user_id,))
+        fila = cursor.fetchone()
+        if fila:
+            return Usuario.from_dict(dict(fila))
+        cursor.execute("SELECT * FROM personal WHERE user_id = ?", (user_id,))
+        fila = cursor.fetchone()
+        if fila:
+            return Usuario(
+                user_id=fila["user_id"],
+                rut=fila["rut"],
+                nombre=fila["nombre"],
+                email=fila["email"],
+                telefono=fila["telefono"],
+                sexo=fila["sexo"],
+                password_hash=fila["password_hash"],
+                tipo_usuario=fila["rol"],
+                activo=1,
+            )
+        return None
+
+    def obtener_rut_por_id(self, user_id: int) -> Optional[str]:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT rut FROM usuarios WHERE user_id = ?", (user_id,))
+        fila = cursor.fetchone()
+        if fila:
+            return fila["rut"]
+        cursor.execute("SELECT rut FROM personal WHERE user_id = ?", (user_id,))
+        fila = cursor.fetchone()
+        return fila["rut"] if fila else None
+
+    def obtener_id_por_rut(self, rut: str) -> Optional[int]:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT user_id FROM usuarios WHERE rut = ?", (rut,))
+        fila = cursor.fetchone()
+        if fila:
+            return fila["user_id"]
+        cursor.execute("SELECT user_id FROM personal WHERE rut = ?", (rut,))
+        fila = cursor.fetchone()
+        return fila["user_id"] if fila else None
+
+    def obtener_saldo_por_id(self, user_id: int) -> float:
+        rut = self.obtener_rut_por_id(user_id)
+        return self.obtener_saldo(rut) if rut else 0.0
+
+    # =====================================================
+    # LOGIN ATTEMPTS (brute-force protection, persistente)
+    # =====================================================
+
+    MAX_LOGIN_ATTEMPTS = 5
+    LOCKOUT_SECONDS = 300  # 5 minutos
+
+    def check_brute_force(self, identifier: str) -> bool:
+        """Retorna True si el identificador (rut o IP) está bloqueado."""
+        cursor = self._conexion.cursor()
+        now = time.time()
+        cursor.execute(
+            "SELECT attempts, locked_until FROM login_attempts WHERE identifier = ?",
+            (identifier,)
+        )
+        fila = cursor.fetchone()
+        if not fila:
+            return False
+        if fila["locked_until"] and now < fila["locked_until"]:
+            return True
+        # Si ya pasó el tiempo de bloqueo, resetear
+        if fila["locked_until"] and now >= fila["locked_until"]:
+            cursor.execute(
+                "UPDATE login_attempts SET attempts = 0, locked_until = NULL WHERE identifier = ?",
+                (identifier,)
+            )
+            self._conexion.commit()
+        return False
+
+    def record_failed_attempt(self, identifier: str):
+        """Registra un intento fallido. Bloquea tras MAX_LOGIN_ATTEMPTS."""
+        cursor = self._conexion.cursor()
+        now = time.time()
+        cursor.execute(
+            "SELECT attempts FROM login_attempts WHERE identifier = ?",
+            (identifier,)
+        )
+        fila = cursor.fetchone()
+        if fila:
+            new_attempts = fila["attempts"] + 1
+            locked_until = None
+            if new_attempts >= self.MAX_LOGIN_ATTEMPTS:
+                locked_until = now + self.LOCKOUT_SECONDS
+            cursor.execute(
+                "UPDATE login_attempts SET attempts = ?, locked_until = ?, last_attempt_at = ? WHERE identifier = ?",
+                (new_attempts, locked_until, now, identifier)
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO login_attempts (identifier, attempts, last_attempt_at) VALUES (?, 1, ?)",
+                (identifier, now)
+            )
+        self._conexion.commit()
+
+    def clear_login_attempts(self, identifier: str):
+        """Limpia intentos fallidos tras login exitoso."""
+        cursor = self._conexion.cursor()
+        cursor.execute("DELETE FROM login_attempts WHERE identifier = ?", (identifier,))
+        self._conexion.commit()
 
     # =====================================================
     # BILLETERA (MER 3.0)
@@ -342,6 +624,23 @@ class BaseDatos:
         billetera = self.obtener_billetera(rut_usuario)
         return billetera.saldo if billetera else 0.0
 
+    def actualizar_session_id(self, rut: str, session_id: str | None, tabla: str = "usuarios") -> bool:
+        """Actualiza el session_id activo de un usuario. Echa al dispositivo anterior."""
+        if tabla not in ("usuarios", "personal"):
+            raise ValueError(f"Tabla no permitida: {tabla}")
+        cursor = self._conexion.cursor()
+        cursor.execute(f"UPDATE {tabla} SET session_id = ? WHERE rut = ?", (session_id, rut))
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
+    def obtener_session_id(self, rut: str, tabla: str = "usuarios") -> str | None:
+        if tabla not in ("usuarios", "personal"):
+            raise ValueError(f"Tabla no permitida: {tabla}")
+        cursor = self._conexion.cursor()
+        cursor.execute(f"SELECT session_id FROM {tabla} WHERE rut = ?", (rut,))
+        fila = cursor.fetchone()
+        return fila["session_id"] if fila else None
+
     def verificar_deuda(self, rut_usuario: str) -> dict:
         saldo = self.obtener_saldo(rut_usuario)
         tiene_deuda = saldo < 0
@@ -349,19 +648,44 @@ class BaseDatos:
             "tiene_deuda": tiene_deuda,
             "saldo_actual": saldo,
             "monto_deuda": abs(saldo) if tiene_deuda else 0.0,
+            "suspension_deuda": self._obtener_suspension_deuda(rut_usuario),
         }
 
-    def registrar_pago_efectivo(self, rut_usuario: str, monto: float, chofer_rut: str) -> bool:
-        saldo_actual = self.obtener_saldo(rut_usuario)
-        nuevo_saldo = saldo_actual + monto
-        if self.actualizar_saldo(rut_usuario, nuevo_saldo):
-            self.registrar_auditoria(
-                accion="PAGO_EFECTIVO",
-                usuario_rut=chofer_rut,
-                detalle=f"Pago efectivo ${monto} para {rut_usuario}. Saldo: ${saldo_actual} -> ${nuevo_saldo}",
-            )
-            return True
-        return False
+    def _obtener_suspension_deuda(self, rut_usuario: str) -> bool:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT suspension_deuda FROM billetera WHERE rut_usuario = ?", (rut_usuario,))
+        fila = cursor.fetchone()
+        return bool(fila and fila["suspension_deuda"])
+
+    def evaluar_suspension_deuda(self, rut_usuario: str):
+        """Actualiza el flag de suspensión según el saldo actual.
+
+        - Si el saldo cae bajo -LIMITE_DEUDA → suspender.
+        - Si el saldo llega a >= 0 (deuda pagada en su totalidad) → reactivar.
+        - Bajar de 12.000 sin llegar a 0 NO reactiva.
+        """
+        saldo = self.obtener_saldo(rut_usuario)
+        if saldo < -LIMITE_DEUDA:
+            nuevo = 1
+        elif saldo >= 0:
+            nuevo = 0
+        else:
+            return  # entre -LIMITE y 0: no cambia el flag actual
+        cursor = self._conexion.cursor()
+        cursor.execute(
+            "UPDATE billetera SET suspension_deuda = ? WHERE rut_usuario = ?",
+            (nuevo, rut_usuario),
+        )
+        self._conexion.commit()
+
+    def obtener_usuarios_baneados(self) -> list:
+        cursor = self._conexion.cursor()
+        cursor.execute("""
+            SELECT u.user_id FROM billetera b
+            JOIN usuarios u ON b.rut_usuario = u.rut
+            WHERE b.suspension_deuda = 1 AND u.user_id IS NOT NULL
+        """)
+        return [{"id": row["user_id"]} for row in cursor.fetchall()]
 
     # =====================================================
     # RECARGA (MER 3.0)
@@ -386,10 +710,35 @@ class BaseDatos:
         cursor = self._conexion.cursor()
         cursor.execute(
             "UPDATE recarga SET estado = ?, fecha_confirmacion = ? WHERE fintoc_payment_id = ?",
-            (estado.value, str(datetime.now()), fintoc_payment_id),
+            (estado.value, str(ahora_cl()), fintoc_payment_id),
         )
         self._conexion.commit()
         return cursor.rowcount > 0
+
+    def cambiar_estado_recarga_condicional(
+        self,
+        fintoc_payment_id: str,
+        nuevo_estado: EstadoPago,
+        estados_origen: tuple = ("pendiente", "procesando"),
+    ) -> bool:
+        """UPDATE condicional: solo transiciona desde estados_origen.
+        Devuelve True solo si esta llamada cambió el estado (rowcount == 1);
+        así dos webhooks concurrentes no pueden acreditar el mismo pago dos veces."""
+        placeholders = ",".join("?" * len(estados_origen))
+        cursor = self._conexion.cursor()
+        cursor.execute(
+            f"""UPDATE recarga
+                SET estado = ?, fecha_confirmacion = ?
+                WHERE fintoc_payment_id = ? AND estado IN ({placeholders})""",
+            (
+                nuevo_estado.value,
+                str(ahora_cl()),
+                fintoc_payment_id,
+                *[e.value if isinstance(e, EstadoPago) else e for e in estados_origen],
+            ),
+        )
+        self._conexion.commit()
+        return cursor.rowcount == 1
 
     def obtener_recarga_por_fintoc_id(self, fintoc_payment_id: str) -> Optional[Recarga]:
         cursor = self._conexion.cursor()
@@ -421,7 +770,7 @@ class BaseDatos:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     personal.rut, personal.nombre, personal.email,
-                    personal.telefono, datetime.now().isoformat(),
+                    personal.telefono, ahora_cl().isoformat(),
                     personal.sexo, personal.password_hash,
                     personal.jornada, personal.rol,
                 ),
@@ -444,6 +793,75 @@ class BaseDatos:
 
     def listar_choferes(self) -> list:
         return [p.to_dict() for p in self.listar_personal_por_rol("chofer")]
+
+    def listar_todos_personal(self) -> list:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT * FROM personal ORDER BY rol, nombre")
+        return [Personal.from_dict(dict(f)) for f in cursor.fetchall()]
+
+    def listar_personal_con_jornada(self) -> list:
+        """Personal + info de jornada activa (patente, ruta, sentido, presencia)."""
+        cursor = self._conexion.cursor()
+        cursor.execute("""
+            SELECT p.rut, p.user_id, p.nombre, p.email, p.telefono,
+                   p.fecha_de_registro, p.sexo, p.jornada, p.rol,
+                   p.ultima_presencia, p.activo,
+                   b.patente AS bus_patente,
+                   j.bus_id AS bus_id_activo,
+                   j.ruta_id AS ruta_id_activa,
+                   j.direccion AS direccion_jornada,
+                   r.nombre AS ruta_nombre,
+                   r.origen AS ruta_origen,
+                   r.destino AS ruta_destino
+            FROM personal p
+            LEFT JOIN jornadas j
+                ON p.rut = j.chofer_rut AND j.fecha_fin IS NULL
+            LEFT JOIN buses b ON j.bus_id = b.id
+            LEFT JOIN rutas r ON j.ruta_id = r.id
+            ORDER BY p.rol, p.nombre
+        """)
+        return [dict(f) for f in cursor.fetchall()]
+
+    def registrar_presencia(self, rut: str) -> bool:
+        """Actualiza la ultima vez que el chofer hizo heartbeat."""
+        cursor = self._conexion.cursor()
+        cursor.execute(
+            "UPDATE personal SET ultima_presencia = ? WHERE rut = ?",
+            (ahora_cl().isoformat(), rut),
+        )
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
+    def actualizar_personal(self, rut: str, datos: dict) -> bool:
+        campos_permitidos = {"nombre", "email", "telefono", "sexo", "rol"}
+        campos = {k: v for k, v in datos.items() if k in campos_permitidos and v is not None}
+        if not campos:
+            return False
+        set_clause = ", ".join(f"{k} = ?" for k in campos)
+        valores = list(campos.values()) + [rut]
+        cursor = self._conexion.cursor()
+        cursor.execute(f"UPDATE personal SET {set_clause} WHERE rut = ?", valores)
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
+    def actualizar_password_personal(self, rut: str, password_hash: str) -> bool:
+        cursor = self._conexion.cursor()
+        cursor.execute("UPDATE personal SET password_hash = ? WHERE rut = ?", (password_hash, rut))
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
+    def eliminar_personal(self, rut: str) -> bool:
+        cursor = self._conexion.cursor()
+        cursor.execute("DELETE FROM personal WHERE rut = ?", (rut,))
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
+    def setear_activo_personal(self, rut: str, activo: int) -> bool:
+        """Soft-delete: habilita/deshabilita personal sin borrar datos."""
+        cursor = self._conexion.cursor()
+        cursor.execute("UPDATE personal SET activo = ? WHERE rut = ?", (activo, rut))
+        self._conexion.commit()
+        return cursor.rowcount > 0
 
     # =====================================================
     # BUSES (MER 3.0)
@@ -470,12 +888,56 @@ class BaseDatos:
     def listar_buses_disponibles(self) -> list:
         cursor = self._conexion.cursor()
         cursor.execute("""
-            SELECT b.id, b.patente, b.activo, b.pasajeros
+            SELECT b.id, b.patente, b.activo, b.pasajeros,
+                   CASE WHEN j.id IS NOT NULL THEN 1 ELSE 0 END as en_jornada,
+                   j.chofer_rut as chofer_actual
             FROM buses b
+            LEFT JOIN jornadas j ON b.id = j.bus_id AND j.fecha_fin IS NULL
             WHERE b.activo = 1
             ORDER BY b.id
         """)
         return [dict(f) for f in cursor.fetchall()]
+
+    def crear_bus_auto(self, patente: str, pasajeros: int = 40) -> int:
+        """Crea un bus con id autogenerado (rowid). Retorna el id."""
+        cursor = self._conexion.cursor()
+        cursor.execute(
+            "INSERT INTO buses (patente, pasajeros) VALUES (?, ?)",
+            (patente, pasajeros),
+        )
+        self._conexion.commit()
+        return cursor.lastrowid
+
+    def listar_buses_todos(self) -> list:
+        """Catalogo completo de buses (incluye inactivas), activos primero."""
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT * FROM buses ORDER BY activo DESC, id")
+        return [dict(f) for f in cursor.fetchall()]
+
+    def buscar_bus_por_patente(self, patente: str) -> Optional[dict]:
+        cursor = self._conexion.cursor()
+        cursor.execute("SELECT * FROM buses WHERE patente = ?", (patente,))
+        fila = cursor.fetchone()
+        return dict(fila) if fila else None
+
+    def actualizar_bus(self, bus_id: int, datos: dict) -> bool:
+        campos_permitidos = {"patente", "pasajeros"}
+        campos = {k: v for k, v in datos.items() if k in campos_permitidos and v is not None}
+        if not campos:
+            return False
+        set_clause = ", ".join(f"{k} = ?" for k in campos)
+        valores = list(campos.values()) + [bus_id]
+        cursor = self._conexion.cursor()
+        cursor.execute(f"UPDATE buses SET {set_clause} WHERE id = ?", valores)
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
+    def setear_activo_bus(self, bus_id: int, activo: int) -> bool:
+        """Soft-delete: habilita/deshabilita bus sin borrar datos (FKs de viajes/jornadas)."""
+        cursor = self._conexion.cursor()
+        cursor.execute("UPDATE buses SET activo = ? WHERE id = ?", (activo, bus_id))
+        self._conexion.commit()
+        return cursor.rowcount > 0
 
     # =====================================================
     # RUTAS (MER 3.0)
@@ -483,8 +945,12 @@ class BaseDatos:
 
     def crear_ruta(self, nombre: str, origen: str, destino: str, tarifa_maxima: float = 0.0) -> int:
         cursor = self._conexion.cursor()
+        # Defaults Chillán–Yungay: 82.5 km, nodo medio 90/180 (config KM_TOTALES_RUTA / PUNTO_MEDIO_RUTA)
         cursor.execute(
-            "INSERT INTO rutas (nombre, origen, destino, tarifa_maxima) VALUES (?, ?, ?, ?)",
+            """
+            INSERT INTO rutas (nombre, origen, destino, tarifa_maxima, km_total, punto_medio, version)
+            VALUES (?, ?, ?, ?, 82.5, 90, 1)
+            """,
             (nombre, origen, destino, tarifa_maxima),
         )
         self._conexion.commit()
@@ -506,7 +972,7 @@ class BaseDatos:
     # =====================================================
 
     def crear_recorrido(self, id_ruta: int, id_bus: int, id_personal: str) -> int:
-        ahora = datetime.now()
+        ahora = ahora_cl()
         cursor = self._conexion.cursor()
         cursor.execute(
             """INSERT INTO recorrido (id_ruta, id_bus, id_personal, fecha_recorrido, hora_recorrido)
@@ -537,9 +1003,9 @@ class BaseDatos:
     def cargar_checkpoints(self, checkpoints: list, ruta_id: int) -> int:
         cursor = self._conexion.cursor()
         cursor.executemany(
-            """INSERT OR REPLACE INTO checkpoints (id, ruta_id, nombre, latitud, longitud, orden)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            [(c["id"], ruta_id, c.get("nombre", ""), c["latitud"], c["longitud"], c["id"]) for c in checkpoints],
+            """INSERT OR REPLACE INTO checkpoints (id, ruta_id, nombre, latitud, longitud, orden, tipo)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            [(c["id"], ruta_id, c.get("nombre", ""), c["latitud"], c["longitud"], c["id"], c.get("tipo", "abierto")) for c in checkpoints],
         )
         self._conexion.commit()
         return len(checkpoints)
@@ -605,15 +1071,19 @@ class BaseDatos:
 
     def insertar_viaje(self, rut_usuario: str, id_ruta: int,
                        token_qr: str, tramo_subida: int,
-                       edad_usuario: int = 0, sexo_usuario: str = '') -> int:
+                       edad_usuario: int = 0, sexo_usuario: str = '',
+                       bus_id: int = None,
+                       monto_cobrado_subida: float = 0.0) -> int:
         cursor = self._conexion.cursor()
         cursor.execute(
             """INSERT INTO viajes
                (rut_usuario, id_ruta, token_qr, tramo_subida,
-                fecha_hora_inicio, edad_usuario, sexo_usuario, estado, nodos_recorridos)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'en_curso', 1)""",
+                fecha_hora_inicio, edad_usuario, sexo_usuario, estado, nodos_recorridos, bus_id,
+                monto_cobrado_subida)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'en_curso', 1, ?, ?)""",
             (rut_usuario, id_ruta, token_qr, tramo_subida,
-             datetime.now().isoformat(), edad_usuario, sexo_usuario),
+             ahora_cl().isoformat(), edad_usuario, sexo_usuario, bus_id,
+             monto_cobrado_subida or 0.0),
         )
         self._conexion.commit()
         return cursor.lastrowid
@@ -626,14 +1096,14 @@ class BaseDatos:
                    tramo_bajada = ?, fecha_hora_fin = ?, estado = 'completado',
                    nodos_recorridos = ?
                    WHERE id = ?""",
-                (tramo_bajada, datetime.now().isoformat(), nodos_recorridos, viaje_id),
+                (tramo_bajada, ahora_cl().isoformat(), nodos_recorridos, viaje_id),
             )
         else:
             cursor.execute(
                 """UPDATE viajes SET
                    tramo_bajada = ?, fecha_hora_fin = ?, estado = 'completado'
                    WHERE id = ?""",
-                (tramo_bajada, datetime.now().isoformat(), viaje_id),
+                (tramo_bajada, ahora_cl().isoformat(), viaje_id),
             )
         self._conexion.commit()
         return cursor.rowcount > 0
@@ -647,11 +1117,65 @@ class BaseDatos:
         fila = cursor.fetchone()
         return dict(fila) if fila else None
 
+    def extraer_direccion_del_token(self, token_qr: str) -> Optional[str]:
+        """Extrae dirección (IDA/VUELTA) del token_qr embebido en un viaje (formato B{bus}|{ruta}|{I/V}|...)."""
+        if not token_qr:
+            return None
+        try:
+            partes = token_qr.split("|")
+            if len(partes) >= 3:
+                dir_char = partes[2]
+                return "IDA" if dir_char == "I" else "VUELTA" if dir_char == "V" else None
+        except (ValueError, IndexError):
+            pass
+        return None
+
+    def validar_direccion_y_nodo(self, rut_usuario: str, direccion_reportada: str, nodo_actual: int):
+        """
+        Doble barrera de validación contra fraude de dirección:
+        1. Dirección del scan debe coincidir con la del viaje activo
+        2. Nodo de bajada debe ser 'adelante' del nodo de subida en la dirección del viaje
+        Retorna: (permitido: bool, mensaje: str|None, viaje: dict|None)
+        """
+        viaje = self.obtener_viaje_activo(rut_usuario)
+        if not viaje:
+            return True, None, None  # Sin viaje activo → subida permitida
+
+        # Obtener dirección del viaje activo
+        direccion_viaje = self.extraer_direccion_del_token(viaje.get("token_qr", ""))
+        if not direccion_viaje:
+            return True, None, viaje  # Sin dirección en token → no validar
+
+        # Barrera 1: dirección debe coincidir
+        if direccion_viaje != direccion_reportada:
+            return False, f"Dirección {direccion_reportada} no coincide con viaje activo ({direccion_viaje})", viaje
+
+        # Barrera 2: progresión de nodos según dirección
+        tramo_subida = viaje.get("tramo_subida", 0)
+        if direccion_reportada == "IDA":
+            if nodo_actual <= tramo_subida:
+                return False, f"Nodo {nodo_actual} antes del punto de subida ({tramo_subida}) en IDA", viaje
+        elif direccion_reportada == "VUELTA":
+            if nodo_actual >= tramo_subida:
+                return False, f"Nodo {nodo_actual} antes del punto de subida ({tramo_subida}) en VUELTA", viaje
+
+        return True, None, viaje
+
     def obtener_viaje_por_id(self, viaje_id: int) -> Optional[dict]:
         cursor = self._conexion.cursor()
         cursor.execute("SELECT * FROM viajes WHERE id = ?", (viaje_id,))
         fila = cursor.fetchone()
         return dict(fila) if fila else None
+
+    def extraer_bus_id_del_token(self, token_qr: str) -> Optional[int]:
+        """Extrae bus_id del token_qr embebido en un viaje (formato B{bus}|...)."""
+        if not token_qr:
+            return None
+        try:
+            partes = token_qr.split("|")
+            return int(partes[0].replace("B", ""))
+        except (ValueError, IndexError):
+            return None
 
     def historial_viajes(self, rut_usuario: str, limite: int = 20) -> list:
         cursor = self._conexion.cursor()
@@ -705,7 +1229,10 @@ class BaseDatos:
         )
         return [dict(f) for f in cursor.fetchall()]
 
-    def cerrar_viajes_llegada_terminal(self, ruta_id: int, config_precio_tramo: float) -> dict:
+    def cerrar_viajes_llegada_terminal(self, ruta_id: int, config_precio_tramo: float, tarifas_precalculadas: dict = None) -> dict:
+        """Cierra viajes activos al llegar al terminal.
+        Si se provee tarifas_precalculadas {viaje_id: tarifa}, usa esos valores.
+        Si no, usa config_precio_tramo como fallback (precio plano)."""
         viajes_activos = self.obtener_viajes_activos_por_ruta(ruta_id)
         if not viajes_activos:
             return {"cerrados": 0, "mensaje": "No hay viajes activos en esta ruta"}
@@ -723,7 +1250,14 @@ class BaseDatos:
             if nodos_recorridos < 1:
                 nodos_recorridos = 1
 
-            tarifa = nodos_recorridos * config_precio_tramo
+            # Usar tarifa precalculada si existe (esperada ya como DIFERENCIA),
+            # sino fallback a precio plano menos lo cobrado en subida
+            if tarifas_precalculadas and viaje["id"] in tarifas_precalculadas:
+                tarifa = tarifas_precalculadas[viaje["id"]]
+            else:
+                tarifa_completa = nodos_recorridos * config_precio_tramo
+                ya_cobrado = viaje.get("monto_cobrado_subida") or 0.0
+                tarifa = max(0.0, tarifa_completa - ya_cobrado)
 
             # Cerrar viaje
             self.finalizar_viaje(viaje["id"], tramo_terminal)
@@ -731,16 +1265,16 @@ class BaseDatos:
             # Crear tarifa
             tarifa_id = self.crear_tarifa(viaje["id"], nodos_recorridos, tarifa)
 
-            # Crear transaccion de castigo
+            # Crear transaccion de castigo solo por lo que falta cobrar
             transaccion = Transaccion(
                 id_tarifa=tarifa_id,
                 rut_usuario=viaje["rut_usuario"],
                 monto=tarifa,
                 saldo_pendiente=0.0,
                 tipo="castigo_terminal",
-                datos=f"Auto-cierre por llegada a terminal. Nodos: {nodos_recorridos}",
-                timestamp_dispositivo=datetime.now().isoformat(),
-                fecha_pago=datetime.now().isoformat(),
+                datos=f"Auto-cierre por llegada a terminal. Nodos: {nodos_recorridos}. Cobrado en subida: {viaje.get('monto_cobrado_subida') or 0.0}",
+                timestamp_dispositivo=ahora_cl().isoformat(),
+                fecha_pago=ahora_cl().isoformat(),
             )
             self.crear_transaccion(transaccion)
 
@@ -785,7 +1319,7 @@ class BaseDatos:
         cerrados = 0
         for viaje in viajes_abiertos:
             inicio = datetime.fromisoformat(viaje["fecha_hora_inicio"])
-            horas_transcurridas = (datetime.now() - inicio).total_seconds() / 3600
+            horas_transcurridas = (ahora_cl() - inicio).total_seconds() / 3600
 
             if horas_transcurridas >= horas_limite:
                 # Cerrar con tramo de subida como castigo minimo
@@ -898,7 +1432,7 @@ class BaseDatos:
         cursor = self._conexion.cursor()
         cursor.execute(
             "UPDATE transaccion SET sincronizado = 1, fecha_sincronizacion = ? WHERE id = ?",
-            (datetime.now().isoformat(), transaccion_id),
+            (ahora_cl().isoformat(), transaccion_id),
         )
         self._conexion.commit()
         return cursor.rowcount > 0
@@ -907,21 +1441,28 @@ class BaseDatos:
     # JORNADAS (auxiliar)
     # =====================================================
 
-    def iniciar_jornada(self, chofer_rut: str, bus_id: int, ruta_id: int = None) -> int:
+    def iniciar_jornada(self, chofer_rut: str, bus_id: int, ruta_id: int = None,
+                        direccion: str = "IDA") -> int:
         cursor = self._conexion.cursor()
         cursor.execute(
-            "INSERT INTO jornadas (chofer_rut, bus_id, ruta_id, fecha_inicio) VALUES (?, ?, ?, ?)",
-            (chofer_rut, bus_id, ruta_id, datetime.now().isoformat()),
+            "INSERT INTO jornadas (chofer_rut, bus_id, ruta_id, direccion, fecha_inicio) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (chofer_rut, bus_id, ruta_id, direccion, ahora_cl().isoformat()),
         )
+        cursor.execute("UPDATE personal SET jornada = '1' WHERE rut = ?", (chofer_rut,))
         self._conexion.commit()
         return cursor.lastrowid
 
     def cerrar_jornada(self, jornada_id: int, recaudacion: float, viajes: int) -> bool:
         cursor = self._conexion.cursor()
+        cursor.execute("SELECT chofer_rut FROM jornadas WHERE id = ?", (jornada_id,))
+        fila = cursor.fetchone()
         cursor.execute(
             "UPDATE jornadas SET fecha_fin = ?, recaudacion_total = ?, viajes_totales = ? WHERE id = ?",
-            (datetime.now().isoformat(), recaudacion, viajes, jornada_id),
+            (ahora_cl().isoformat(), recaudacion, viajes, jornada_id),
         )
+        if fila:
+            cursor.execute("UPDATE personal SET jornada = '0' WHERE rut = ?", (fila["chofer_rut"],))
         self._conexion.commit()
         return cursor.rowcount > 0
 
@@ -938,8 +1479,10 @@ class BaseDatos:
         cursor = self._conexion.cursor()
         cursor.execute(
             """SELECT COUNT(*) FROM viajes v
-               JOIN jornadas j ON v.id_ruta = j.ruta_id
-               WHERE j.chofer_rut = ? AND j.fecha_fin IS NULL AND v.estado = 'completado'""",
+               JOIN jornadas j ON v.bus_id = j.bus_id
+               WHERE j.chofer_rut = ? AND j.fecha_fin IS NULL AND v.estado = 'completado'
+               AND v.fecha_hora_inicio >= j.fecha_inicio
+               AND v.bus_id IS NOT NULL""",
             (chofer_rut,),
         )
         return cursor.fetchone()[0]
@@ -947,10 +1490,13 @@ class BaseDatos:
     def recaudacion_jornada(self, chofer_rut: str) -> float:
         cursor = self._conexion.cursor()
         cursor.execute(
-            """SELECT COALESCE(SUM(t.costo_tramo), 0) FROM tarifa t
-               JOIN viajes v ON t.id_viaje = v.id
-               JOIN jornadas j ON v.id_ruta = j.ruta_id
-               WHERE j.chofer_rut = ? AND j.fecha_fin IS NULL AND v.estado = 'completado'""",
+            """SELECT COALESCE(SUM(t.costo_tramo), 0) + COALESCE(SUM(v.monto_cobrado_subida), 0)
+               FROM viajes v
+               LEFT JOIN tarifa t ON t.id_viaje = v.id
+               JOIN jornadas j ON v.bus_id = j.bus_id
+               WHERE j.chofer_rut = ? AND j.fecha_fin IS NULL AND v.estado = 'completado'
+               AND v.fecha_hora_inicio >= j.fecha_inicio
+               AND v.bus_id IS NOT NULL""",
             (chofer_rut,),
         )
         return cursor.fetchone()[0]
@@ -962,7 +1508,7 @@ class BaseDatos:
 
         for jornada in jornadas_abiertas:
             inicio = datetime.fromisoformat(jornada['fecha_inicio'])
-            horas_transcurridas = (datetime.now() - inicio).total_seconds() / 3600
+            horas_transcurridas = (ahora_cl() - inicio).total_seconds() / 3600
 
             if horas_transcurridas > 12:
                 recaudacion = self.recaudacion_jornada(jornada['chofer_rut'])
@@ -984,7 +1530,7 @@ class BaseDatos:
         cursor.execute(
             """INSERT INTO audit_log (timestamp, usuario_rut, accion, detalle, ip_address)
                VALUES (?, ?, ?, ?, ?)""",
-            (datetime.now().isoformat(), usuario_rut, accion, detalle, ip_address),
+            (ahora_cl().isoformat(), usuario_rut, accion, detalle, ip_address),
         )
         self._conexion.commit()
         logger.info(f"[AUDIT] {accion} | user={usuario_rut} | {detalle}")
@@ -994,7 +1540,7 @@ class BaseDatos:
     # =====================================================
 
     def actualizar_estadisticas(self, usuario_rut: str, tramos: int):
-        ahora = datetime.now()
+        ahora = ahora_cl()
         mes_actual = ahora.month
         anio_actual = ahora.year
 
@@ -1170,6 +1716,80 @@ class BaseDatos:
             self._conexion.close()
             self._conexion = None
             BaseDatos._instancia = None
+
+    # =====================================================
+    # REPORTES DE RECAUDACION POR BUS
+    # =====================================================
+
+    def recaudacion_diaria_por_bus(self, fecha_inicio: str, fecha_fin: str, bus_id: int = None) -> list:
+        """Recaudación diaria agrupada por bus. Si bus_id se provee, filtra solo ese bus."""
+        cursor = self._conexion.cursor()
+        query = """
+            SELECT DATE(v.fecha_hora_inicio) as dia,
+                   v.bus_id, b.patente,
+                   COUNT(*) as viajes,
+                   COALESCE(SUM(t.costo_tramo), 0) + COALESCE(SUM(v.monto_cobrado_subida), 0) as ingresos
+            FROM viajes v
+            LEFT JOIN tarifa t ON t.id_viaje = v.id
+            JOIN buses b ON b.id = v.bus_id
+            WHERE v.estado = 'completado'
+              AND v.fecha_hora_inicio >= ?
+              AND v.fecha_hora_inicio <= ?
+              AND v.bus_id IS NOT NULL
+        """
+        params = [fecha_inicio, fecha_fin + "T23:59:59"]
+        if bus_id is not None:
+            query += " AND v.bus_id = ?"
+            params.append(bus_id)
+        query += " GROUP BY dia, v.bus_id ORDER BY dia, v.bus_id"
+        cursor.execute(query, params)
+        return [dict(f) for f in cursor.fetchall()]
+
+    def recaudacion_mensual_por_bus(self, anio: str, bus_id: int = None) -> list:
+        """Recaudación mensual agrupada por bus para un año dado."""
+        cursor = self._conexion.cursor()
+        query = """
+            SELECT strftime('%Y-%m', v.fecha_hora_inicio) as mes,
+                   v.bus_id, b.patente,
+                   COUNT(*) as viajes,
+                   COALESCE(SUM(t.costo_tramo), 0) + COALESCE(SUM(v.monto_cobrado_subida), 0) as ingresos
+            FROM viajes v
+            LEFT JOIN tarifa t ON t.id_viaje = v.id
+            JOIN buses b ON b.id = v.bus_id
+            WHERE v.estado = 'completado'
+              AND strftime('%Y', v.fecha_hora_inicio) = ?
+              AND v.bus_id IS NOT NULL
+        """
+        params = [anio]
+        if bus_id is not None:
+            query += " AND v.bus_id = ?"
+            params.append(bus_id)
+        query += " GROUP BY mes, v.bus_id ORDER BY mes, v.bus_id"
+        cursor.execute(query, params)
+        return [dict(f) for f in cursor.fetchall()]
+
+    def recaudacion_anual_por_bus(self, anio_inicio: str, anio_fin: str, bus_id: int = None) -> list:
+        """Recaudación anual agrupada por bus en un rango de años."""
+        cursor = self._conexion.cursor()
+        query = """
+            SELECT strftime('%Y', v.fecha_hora_inicio) as anio,
+                   v.bus_id, b.patente,
+                   COUNT(*) as viajes,
+                   COALESCE(SUM(t.costo_tramo), 0) + COALESCE(SUM(v.monto_cobrado_subida), 0) as ingresos
+            FROM viajes v
+            LEFT JOIN tarifa t ON t.id_viaje = v.id
+            JOIN buses b ON b.id = v.bus_id
+            WHERE v.estado = 'completado'
+              AND strftime('%Y', v.fecha_hora_inicio) BETWEEN ? AND ?
+              AND v.bus_id IS NOT NULL
+        """
+        params = [anio_inicio, anio_fin]
+        if bus_id is not None:
+            query += " AND v.bus_id = ?"
+            params.append(bus_id)
+        query += " GROUP BY anio, v.bus_id ORDER BY anio, v.bus_id"
+        cursor.execute(query, params)
+        return [dict(f) for f in cursor.fetchall()]
 
 
 bd = BaseDatos()

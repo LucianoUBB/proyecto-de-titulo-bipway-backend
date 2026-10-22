@@ -3,17 +3,17 @@ services:
     build: .
     container_name: bipway-backend
     ports:
-      - "5000:5000"
+      - "8010:5000"
     volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
+      - ./data:/app/data:Z
+      - ./logs:/app/logs:Z
     env_file:
       - .env
     environment:
       - DATABASE_PATH=data/bipway.db
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/docs/')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
       interval: 30s
       timeout: 5s
       retries: 3

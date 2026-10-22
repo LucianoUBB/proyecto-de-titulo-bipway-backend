@@ -1,10 +1,13 @@
 from flask import Blueprint, request, jsonify
-from datetime import datetime
+from datetime import datetime, timezone
 
 from base_datos import bd
 from auth import requiere_auth
-from tablet_service import parsear_qr_firmado, firmar_qr
-from config import PRECIO_TRAMO, TARIFA_MINIMA, UMBRAL_TRAMOS_MINIMOS
+from tablet_service import parsear_qr_firmado, firmar_qr, estado_tablet
+from config import (
+    PRECIO_TRAMO, TARIFA_MINIMA, UMBRAL_TRAMOS_MINIMOS,
+    PRECIO_NODO_ABIERTO, PRECIO_NODO_CIUDAD, PUNTO_MEDIO_RUTA, es_terminal, ahora_cl
+)
 from limiter_config import limiter
 from models import Transaccion
 
@@ -14,8 +17,53 @@ viajes = Blueprint("viajes", __name__)
 # Clave: bus_id, Valor: timestamp de última actividad
 _actividad_reciente = {}
 
-PUNTO_MEDIO_RUTA = 765
 TIMEOUT_TERMINAL_MINUTOS = 8
+
+
+def calcular_tarifa_diferenciada(tramo_subida: int, tramo_bajada: int, ruta_id: int) -> float:
+    """
+    Calcula la tarifa contando nodos por tipo y multiplicando por el precio correspondiente.
+    ciudad (125m): PRECIO_NODO_CIUDAD | abierto (1km): PRECIO_NODO_ABIERTO
+    Cada extremo en nodo suelto suma 1 nodo extra; los terminales (1/180) no expanden el rango.
+    """
+    lo = min(tramo_subida, tramo_bajada)
+    hi = max(tramo_subida, tramo_bajada)
+    # fin es exclusivo: hi suelto se incluye como extra; hi terminal queda fuera (como siempre)
+    inicio = lo if es_terminal(lo) else lo - 1
+    fin = hi if es_terminal(hi) else hi + 1
+
+    checkpoints = bd.obtener_checkpoints(ruta_id)
+    if not checkpoints:
+        nodos = fin - inicio
+        return max(nodos * PRECIO_NODO_ABIERTO, TARIFA_MINIMA)
+
+    cp_dict = {cp["id"]: cp for cp in checkpoints}
+
+    nodos_a_recorrer = range(inicio, fin)
+
+    nodos_ciudad = 0
+    nodos_abierto = 0
+    for nodo_id in nodos_a_recorrer:
+        cp = cp_dict.get(nodo_id)
+        tipo = cp.get("tipo", "abierto") if cp else "abierto"
+        if tipo == "ciudad":
+            nodos_ciudad += 1
+        else:
+            nodos_abierto += 1
+
+    total = (nodos_ciudad * PRECIO_NODO_CIUDAD) + (nodos_abierto * PRECIO_NODO_ABIERTO)
+    return max(total, TARIFA_MINIMA)
+
+
+def calcular_diferencia_bajada(tarifa_real: float, monto_ya_cobrado: float) -> float:
+    """Cobra en bajada solo la diferencia respecto a lo ya cobrado en subida."""
+    return max(0.0, tarifa_real - (monto_ya_cobrado or 0.0))
+
+
+def calcular_tarifa_simulacion(nodos_recorridos: int) -> float:
+    """Tarifa para simulaciones: precio plano por nodo (PRECIO_NODO_ABIERTO).
+    Para pruebas y demos, todos los nodos tienen el mismo precio."""
+    return max(nodos_recorridos * PRECIO_NODO_ABIERTO, TARIFA_MINIMA)
 
 
 def calcular_edad(fecha_nacimiento: str) -> int:
@@ -53,9 +101,15 @@ def registrar_subida():
     if not data:
         return jsonify({"exito": False, "mensaje": "Datos requeridos"}), 400
 
-    # Nuevo flujo: el validador envía rut_pasajero
+    # Nuevo flujo: el validador envía user_id_pasajero
     # Flujo legacy: el pasajero envía token_qr y se autentica él mismo
-    rut_pasajero = data.get("rut_pasajero", request.usuario_rut)
+    user_id_pasajero = data.get("user_id_pasajero")
+    if user_id_pasajero is not None:
+        rut_pasajero = bd.obtener_rut_por_id(user_id_pasajero)
+        if not rut_pasajero:
+            return jsonify({"exito": False, "mensaje": "Pasajero no encontrado"}), 404
+    else:
+        rut_pasajero = data.get("rut_pasajero", request.usuario_rut)
 
     token_qr = data.get("token_qr", "")
     lat = data.get("latitud")
@@ -77,10 +131,10 @@ def registrar_subida():
         return jsonify({"exito": False, "mensaje": "Ya tienes un viaje activo", "viaje_id": viaje_activo["id"]}), 409
 
     deuda = bd.verificar_deuda(rut_pasajero)
-    if deuda["tiene_deuda"]:
+    if deuda["suspension_deuda"]:
         return jsonify({
             "exito": False,
-            "mensaje": "Tienes deuda pendiente. Debes regularizar tu saldo antes de abordar.",
+            "mensaje": "Cuenta suspendida por deuda excedida. Recarga para regularizar tu situación.",
             "deuda": deuda,
             "requiere_pago": True,
         }), 402
@@ -125,17 +179,25 @@ def registrar_subida():
     edad_usuario = calcular_edad(usuario.fecha_nacimiento) if usuario else 0
     sexo_usuario = usuario.sexo if usuario else ''
 
+    # Cobro de subida: TARIFA_MINIMA siempre (puede dejar saldo negativo = deuda)
+    saldo_anterior_subida = bd.obtener_saldo(rut_pasajero)
+    monto_subida = float(TARIFA_MINIMA)
+    bd.actualizar_saldo(rut_pasajero, saldo_anterior_subida - monto_subida)
+    bd.evaluar_suspension_deuda(rut_pasajero)
+
     viaje_id = bd.insertar_viaje(
         rut_usuario=rut_pasajero,
         id_ruta=id_ruta,
-        token_qr=token_qr or f"B{id_bus_token}|{id_ruta}|{'I' if direccion == 'IDA' else 'V'}|T{int(datetime.now().timestamp())}",
+        token_qr=token_qr or f"B{id_bus_token}|{id_ruta}|{'I' if direccion == 'IDA' else 'V'}|T{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
         tramo_subida=tramo,
         edad_usuario=edad_usuario,
         sexo_usuario=sexo_usuario,
+        bus_id=int(id_bus_token) if id_bus_token and str(id_bus_token).isdigit() else None,
+        monto_cobrado_subida=monto_subida,
     )
 
     bd.registrar_auditoria("VIAJE_SUBIDA", rut_pasajero,
-                           f"bus={id_bus_token} tramo={tramo} viaje={viaje_id} por={request.usuario_rut}", request.remote_addr)
+                           f"bus={id_bus_token} tramo={tramo} viaje={viaje_id} cobro_inicial={monto_subida} por={request.usuario_rut}", request.remote_addr)
 
     if id_bus_token:
         _registrar_actividad(int(id_bus_token) if str(id_bus_token).isdigit() else 0)
@@ -146,7 +208,10 @@ def registrar_subida():
         "tramo_subida": tramo,
         "bus_id": id_bus_token,
         "id_ruta": id_ruta,
-        "mensaje": "Subida registrada exitosamente",
+        "monto_cobrado_subida": monto_subida,
+        "saldo_anterior": saldo_anterior_subida,
+        "saldo_nuevo": saldo_anterior_subida - monto_subida,
+        "mensaje": f"Subida registrada. Cobro inicial ${monto_subida:.0f}",
     }), 201
 
 
@@ -158,9 +223,15 @@ def registrar_bajada():
     if not data:
         return jsonify({"exito": False, "mensaje": "Datos requeridos"}), 400
 
-    # Nuevo flujo: el validador envía rut_pasajero
+    # Nuevo flujo: el validador envía user_id_pasajero
     # Flujo legacy: el pasajero se autentica él mismo
-    rut_pasajero = data.get("rut_pasajero", request.usuario_rut)
+    user_id_pasajero = data.get("user_id_pasajero")
+    if user_id_pasajero is not None:
+        rut_pasajero = bd.obtener_rut_por_id(user_id_pasajero)
+        if not rut_pasajero:
+            return jsonify({"exito": False, "mensaje": "Pasajero no encontrado"}), 404
+    else:
+        rut_pasajero = data.get("rut_pasajero", request.usuario_rut)
 
     viaje_id = data.get("viaje_id")
     lat = data.get("latitud")
@@ -176,6 +247,24 @@ def registrar_bajada():
     if viaje["rut_usuario"] != rut_pasajero:
         return jsonify({"exito": False, "mensaje": "No autorizado"}), 403
 
+    # Validar dirección y progresión de nodos (doble barrera anti-fraude)
+    direccion_bajada = data.get("direccion")
+    nodo_bajada = data.get("nodo")
+    if direccion_bajada and nodo_bajada is not None:
+        permitido, msg, _ = bd.validar_direccion_y_nodo(rut_pasajero, direccion_bajada, nodo_bajada)
+        if not permitido:
+            return jsonify({"exito": False, "mensaje": msg}), 400
+
+    # Validar que el viaje activo sea del mismo bus (protección contra fraude)
+    bus_id_bajada = data.get("bus_id")
+    if bus_id_bajada:
+        bus_id_viaje = bd.extraer_bus_id_del_token(viaje.get("token_qr", ""))
+        if bus_id_viaje and int(bus_id_bajada) != bus_id_viaje:
+            return jsonify({
+                "exito": False,
+                "mensaje": f"Tu viaje activo es en el bus {bus_id_viaje}, no en el bus {bus_id_bajada}"
+            }), 409
+
     if viaje["estado"] != "en_curso":
         return jsonify({"exito": False, "mensaje": "Este viaje ya fue finalizado"}), 409
 
@@ -186,27 +275,50 @@ def registrar_bajada():
     if nodos_recorridos < 1:
         nodos_recorridos = 1
 
-    tarifa_calculada = nodos_recorridos * PRECIO_TRAMO
-    if nodos_recorridos < UMBRAL_TRAMOS_MINIMOS:
-        tarifa_final = max(tarifa_calculada, TARIFA_MINIMA)
-    else:
-        tarifa_final = tarifa_calculada
+    # Calcular tarifa real y cobrar solo la diferencia vs lo cobrado en subida
+    tarifa_real = calcular_tarifa_diferenciada(
+        viaje.get("tramo_subida", 1),
+        tramo_bajada,
+        id_ruta
+    )
+    monto_ya = viaje.get("monto_cobrado_subida") or 0.0
+    tarifa_final = calcular_diferencia_bajada(tarifa_real, monto_ya)
 
     saldo_anterior = bd.obtener_saldo(rut_pasajero)
-
-    if saldo_anterior < tarifa_final:
-        return jsonify({
-            "exito": False,
-            "mensaje": f"Saldo insuficiente. Necesitas ${tarifa_final}, tienes ${saldo_anterior}",
-            "saldo_actual": saldo_anterior,
-            "tarifa_requerida": tarifa_final,
-        }), 400
 
     if bd.verificar_transaccion_duplicada(rut_pasajero, viaje["id"]):
         return jsonify({
             "exito": False,
             "mensaje": "Este viaje ya fue cobrado. No se puede procesar dos veces.",
         }), 409
+
+    if tarifa_final <= 0:
+        # Viaje corto: la tarifa real ya está cubierta por el cobro de subida
+        bd.finalizar_viaje(
+            viaje_id=viaje["id"],
+            tramo_bajada=tramo_bajada,
+        )
+        bd.actualizar_estadisticas(rut_pasajero, nodos_recorridos)
+        bd.registrar_auditoria("VIAJE_BAJADA", rut_pasajero,
+                               f"nodos={nodos_recorridos} tarifa_real={tarifa_real} cobro_extra=0 saldo={saldo_anterior} por={request.usuario_rut}",
+                               request.remote_addr)
+        bus_id = viaje.get("bus_id")
+        if bus_id:
+            _registrar_actividad(bus_id)
+        return jsonify({
+            "exito": True,
+            "tramo_subida": viaje["tramo_subida"],
+            "tramo_bajada": tramo_bajada,
+            "nodos_recorridos": nodos_recorridos,
+            "tramos_recorridos": nodos_recorridos,
+            "tarifa": 0.0,
+            "tarifa_real": tarifa_real,
+            "monto_ya_cobrado": monto_ya,
+            "cobro_extra": 0.0,
+            "saldo_anterior": saldo_anterior,
+            "saldo_nuevo": saldo_anterior,
+            "mensaje": "Bajada registrada. Sin cobro extra",
+        })
 
     bd.actualizar_saldo(rut_pasajero, saldo_anterior - tarifa_final)
 
@@ -221,14 +333,19 @@ def registrar_bajada():
         costo_tramo=tarifa_final,
     )
 
+    nuevo_saldo = saldo_anterior - tarifa_final
+    es_deuda = nuevo_saldo < 0
+
     transaccion = Transaccion(
         id_tarifa=tarifa_id,
         rut_usuario=rut_pasajero,
         monto=tarifa_final,
-        saldo_pendiente=saldo_anterior - tarifa_final,
-        tipo="pago_viaje",
-        timestamp_dispositivo=datetime.now().isoformat(),
-        fecha_pago=datetime.now().isoformat(),
+        saldo_pendiente=nuevo_saldo,
+        tipo="deuda_viaje" if es_deuda else "pago_viaje",
+        datos=f"tarifa_real={tarifa_real} monto_ya_cobrado={monto_ya}",
+        timestamp_dispositivo=ahora_cl().isoformat(),
+        fecha_pago=ahora_cl().isoformat() if not es_deuda else None,
+        fecha_deuda=ahora_cl().isoformat() if es_deuda else None,
     )
     tx_id = bd.crear_transaccion(transaccion)
 
@@ -241,8 +358,11 @@ def registrar_bajada():
 
     bd.actualizar_estadisticas(rut_pasajero, nodos_recorridos)
 
+    # Actualizar suspensión por deuda según el nuevo saldo
+    bd.evaluar_suspension_deuda(rut_pasajero)
+
     bd.registrar_auditoria("VIAJE_BAJADA", rut_pasajero,
-                           f"nodos={nodos_recorridos} tarifa={tarifa_final} saldo={saldo_anterior - tarifa_final} por={request.usuario_rut}",
+                           f"nodos={nodos_recorridos} tarifa_real={tarifa_real} cobro_extra={tarifa_final} saldo={saldo_anterior - tarifa_final} por={request.usuario_rut}",
                            request.remote_addr)
 
     bus_id = viaje.get("bus_id")
@@ -256,25 +376,27 @@ def registrar_bajada():
         "nodos_recorridos": nodos_recorridos,
         "tramos_recorridos": nodos_recorridos,
         "tarifa": tarifa_final,
+        "tarifa_real": tarifa_real,
+        "monto_ya_cobrado": monto_ya,
+        "cobro_extra": tarifa_final,
         "saldo_anterior": saldo_anterior,
         "saldo_nuevo": saldo_anterior - tarifa_final,
-        "mensaje": f"Viaje completado. Se descontaron ${tarifa_final}",
+        "mensaje": f"Viaje completado. Cobro extra ${tarifa_final:.0f} (tarifa real ${tarifa_real:.0f})",
     })
 
 
-@viajes.route("/viaje/activo", methods=["GET"])
+@viajes.route("/viaje/activo/<identificador>", methods=["GET"])
 @requiere_auth
-def viaje_activo():
-    viaje = bd.obtener_viaje_activo(request.usuario_rut)
-    if not viaje:
-        return jsonify({"exito": False, "mensaje": "No tienes viaje activo"})
-    return jsonify({"exito": True, "viaje": viaje})
-
-
-@viajes.route("/viaje/activo/<rut>", methods=["GET"])
-@requiere_auth
-def viaje_activo_por_rut(rut):
-    """Verificar si un pasajero tiene viaje activo (usado por el validador)."""
+def viaje_activo_por_identificador(identificador):
+    """Verificar si un pasajero tiene viaje activo (usado por el validador).
+    Acepta user_id (numérico) o RUT (string)."""
+    # Si es numérico, resolver user_id a RUT
+    if identificador.isdigit():
+        rut = bd.obtener_rut_por_id(int(identificador))
+        if not rut:
+            return jsonify({"exito": False, "mensaje": "Pasajero no encontrado"})
+    else:
+        rut = identificador
     viaje = bd.obtener_viaje_activo(rut)
     if not viaje:
         return jsonify({"exito": False, "mensaje": "Sin viaje activo"})
@@ -397,7 +519,17 @@ def registrar_paso_nodo_batch():
 @requiere_auth
 def historial_viajes():
     limite = request.args.get("limite", 20, type=int)
-    viajes_lista = bd.historial_viajes(request.usuario_rut, limite)
+    # tarifa = total real cobrado (800 de subida + extra de bajada); el frontend lee este campo
+    cursor = bd._conexion.cursor()
+    cursor.execute(
+        """SELECT v.*, COALESCE(v.monto_cobrado_subida, 0) + COALESCE(t.costo_tramo, 0) AS tarifa
+           FROM viajes v
+           LEFT JOIN tarifa t ON t.id_viaje = v.id
+           WHERE v.rut_usuario = ?
+           ORDER BY v.fecha_hora_inicio DESC LIMIT ?""",
+        (request.usuario_rut, limite),
+    )
+    viajes_lista = [dict(f) for f in cursor.fetchall()]
     return jsonify({"exito": True, "viajes": viajes_lista})
 
 
@@ -419,18 +551,26 @@ def iniciar_jornada():
 
     bus = bd.obtener_bus(data["id_bus"])
     ruta_id = data.get("ruta_id")
+    direccion = (data.get("direccion") or "IDA").upper()
+    if direccion not in ("IDA", "VUELTA"):
+        return jsonify({"exito": False, "mensaje": "direccion debe ser IDA o VUELTA"}), 400
 
-    jornada_id = bd.iniciar_jornada(request.usuario_rut, data["id_bus"], ruta_id)
+    jornada_id = bd.iniciar_jornada(request.usuario_rut, data["id_bus"], ruta_id, direccion)
+
+    # Sincronizar estado_tablet para que datos-jornada funcione
+    estado_tablet.iniciar_jornada(request.usuario_rut, data["id_bus"], direccion)
 
     bd.registrar_auditoria("JORNADA_INICIAR", request.usuario_rut,
-                           f"bus={data['id_bus']} ruta={ruta_id}", request.remote_addr)
+                           f"bus={data['id_bus']} ruta={ruta_id} dir={direccion}",
+                           request.remote_addr)
 
     return jsonify({
         "exito": True,
         "jornada_id": jornada_id,
         "bus_id": data["id_bus"],
         "ruta_id": ruta_id,
-        "mensaje": f"Jornada iniciada para bus {data['id_bus']}",
+        "direccion": direccion,
+        "mensaje": f"Jornada iniciada para bus {data['id_bus']} en {direccion}",
     }), 201
 
 
@@ -448,6 +588,9 @@ def cerrar_jornada():
     viajes_totales = bd.contar_viajes_jornada(request.usuario_rut)
 
     bd.cerrar_jornada(jornada["id"], recaudacion, viajes_totales)
+
+    # Sincronizar estado_tablet
+    estado_tablet.cerrar_jornada()
 
     bd.registrar_auditoria("JORNADA_CERRAR", request.usuario_rut,
                            f"recaudacion={recaudacion} viajes={viajes_totales}", request.remote_addr)
@@ -480,8 +623,8 @@ def jornada_actual():
     if bus_id:
         cursor = bd._conexion.cursor()
         cursor.execute(
-            "SELECT COUNT(*) as count FROM viajes WHERE estado = 'en_curso' AND id_ruta = ?",
-            (jornada.get('ruta_id'),)
+            "SELECT COUNT(*) as count FROM viajes WHERE estado = 'en_curso' AND bus_id = ?",
+            (bus_id,)
         )
         row = cursor.fetchone()
         pasajeros_a_bordo = row['count'] if row else 0
@@ -492,6 +635,19 @@ def jornada_actual():
         "recaudacion_acumulada": recaudacion,
         "viajes_realizados": viajes_totales,
         "pasajeros_a_bordo": pasajeros_a_bordo,
+    })
+
+
+@viajes.route("/chofer/presencia", methods=["POST"])
+@requiere_auth
+def registrar_presencia_chofer():
+    """Heartbeat del validador: marca que el chofer esta en linea."""
+    if not bd.es_chofer(request.usuario_rut):
+        return jsonify({"exito": False, "mensaje": "No autorizado"}), 403
+    ok = bd.registrar_presencia(request.usuario_rut)
+    return jsonify({
+        "exito": ok,
+        "mensaje": "Presencia registrada" if ok else "Error al registrar presencia",
     })
 
 
@@ -525,172 +681,6 @@ def verificar_actividad():
         "exito": True,
         "actividad": True,
         "timestamp": ultima_actividad,
-    })
-
-
-@viajes.route("/sync/subir", methods=["POST"])
-@requiere_auth
-@limiter.limit("30/minute")
-def sync_subida():
-    data = request.get_json()
-    if not data or "transacciones" not in data:
-        return jsonify({"exito": False, "mensaje": "transacciones es requerido"}), 400
-
-    transacciones = data["transacciones"]
-    procesadas = 0
-    errores = 0
-
-    for tx in transacciones:
-        try:
-            datos = tx.get("datos", {})
-            token_qr = datos.get("token_qr", "")
-            lat = datos.get("latitud")
-            lng = datos.get("longitud")
-
-            if lat is None or lng is None:
-                errores += 1
-                continue
-
-            viaje_activo = bd.obtener_viaje_activo(request.usuario_rut)
-            if viaje_activo:
-                errores += 1
-                continue
-
-            partes = token_qr.split("|")
-            if len(partes) < 2:
-                errores += 1
-                continue
-
-            id_bus_token = partes[0]
-            bus = bd.obtener_bus(id_bus_token)
-            id_ruta = None
-            if bus:
-                cursor = bd._conexion.cursor()
-                cursor.execute(
-                    "SELECT id_ruta FROM recorrido WHERE id_bus = ? ORDER BY id DESC LIMIT 1",
-                    (id_bus_token,),
-                )
-                recorrido = cursor.fetchone()
-                if recorrido:
-                    id_ruta = recorrido["id_ruta"]
-
-            direccion = "IDA"
-            if len(partes) >= 3 and partes[2] == "V":
-                direccion = "VUELTA"
-
-            tramo = bd.buscar_tramo_anterior(lat, lng, id_ruta, direccion) if id_ruta else 1
-
-            usuario = bd.obtener_usuario(request.usuario_rut)
-            edad_usuario = calcular_edad(usuario.fecha_nacimiento) if usuario else 0
-            sexo_usuario = usuario.sexo if usuario else ''
-
-            bd.insertar_viaje(
-                rut_usuario=request.usuario_rut,
-                id_ruta=id_ruta,
-                token_qr=token_qr,
-                tramo_subida=tramo,
-                edad_usuario=edad_usuario,
-                sexo_usuario=sexo_usuario,
-            )
-            procesadas += 1
-        except Exception:
-            errores += 1
-
-    bd.registrar_auditoria("SYNC_SUBIDA", request.usuario_rut,
-                           f"procesadas={procesadas} errores={errores}", request.remote_addr)
-
-    return jsonify({
-        "exito": True,
-        "procesadas": procesadas,
-        "errores": errores,
-    })
-
-
-@viajes.route("/sync/bajar", methods=["POST"])
-@requiere_auth
-@limiter.limit("30/minute")
-def sync_bajada():
-    data = request.get_json()
-    if not data or "transacciones" not in data:
-        return jsonify({"exito": False, "mensaje": "transacciones es requerido"}), 400
-
-    transacciones = data["transacciones"]
-    procesadas = 0
-    errores = 0
-
-    for tx in transacciones:
-        try:
-            datos = tx.get("datos", {})
-            lat = datos.get("latitud")
-            lng = datos.get("longitud")
-            viaje_id = datos.get("viaje_id")
-
-            if lat is None or lng is None:
-                errores += 1
-                continue
-
-            viaje = bd.obtener_viaje_por_id(viaje_id) if viaje_id else bd.obtener_viaje_activo(request.usuario_rut)
-            if not viaje or viaje["estado"] != "en_curso":
-                errores += 1
-                continue
-
-            id_ruta = viaje.get("id_ruta")
-            tramo_bajada = bd.buscar_tramo_cercano(lat, lng, id_ruta) if id_ruta else 1
-            nodos_recorridos = viaje.get("nodos_recorridos", 1)
-            if nodos_recorridos < 1:
-                nodos_recorridos = 1
-
-            tarifa_calculada = nodos_recorridos * PRECIO_TRAMO
-            if nodos_recorridos < UMBRAL_TRAMOS_MINIMOS:
-                tarifa_final = max(tarifa_calculada, TARIFA_MINIMA)
-            else:
-                tarifa_final = tarifa_calculada
-
-            saldo_anterior = bd.obtener_saldo(request.usuario_rut)
-
-            if saldo_anterior >= tarifa_final:
-                if bd.verificar_transaccion_duplicada(request.usuario_rut, viaje["id"]):
-                    errores += 1
-                    continue
-
-                bd.actualizar_saldo(request.usuario_rut, saldo_anterior - tarifa_final)
-                bd.finalizar_viaje(
-                    viaje_id=viaje["id"],
-                    tramo_bajada=tramo_bajada,
-                )
-                tarifa_id = bd.crear_tarifa(
-                    id_viaje=viaje["id"],
-                    tramos_recorridos=nodos_recorridos,
-                    costo_tramo=tarifa_final,
-                )
-                transaccion = Transaccion(
-                    id_tarifa=tarifa_id,
-                    rut_usuario=request.usuario_rut,
-                    monto=tarifa_final,
-                    saldo_pendiente=saldo_anterior - tarifa_final,
-                    tipo="pago_viaje",
-                    timestamp_dispositivo=datetime.now().isoformat(),
-                    fecha_pago=datetime.now().isoformat(),
-                )
-                tx_id = bd.crear_transaccion(transaccion)
-                if tx_id == -1:
-                    bd.actualizar_saldo(request.usuario_rut, saldo_anterior)
-                    errores += 1
-                    continue
-                bd.actualizar_estadisticas(request.usuario_rut, nodos_recorridos)
-                procesadas += 1
-            else:
-                errores += 1
-        except Exception:
-            errores += 1
-
-    bd.registrar_auditoria("SYNC_BAJADA", request.usuario_rut,
-                           f"procesadas={procesadas} errores={errores}", request.remote_addr)
-
-    return jsonify({
-        "exito": True,
-        "procesadas": procesadas,
-        "errores": errores,
     })
 
 
@@ -739,38 +729,6 @@ def verificar_deuda():
     return jsonify({"exito": True, "deuda": deuda})
 
 
-@viajes.route("/chofer/pago-efectivo", methods=["POST"])
-@requiere_auth
-@limiter.limit("10/minute")
-def registrar_pago_efectivo():
-    if not bd.es_chofer(request.usuario_rut):
-        return jsonify({"exito": False, "mensaje": "Solo choferes pueden registrar pagos en efectivo"}), 403
-
-    data = request.get_json()
-    if not data or "rut_pasajero" not in data or "monto" not in data:
-        return jsonify({"exito": False, "mensaje": "rut_pasajero y monto son requeridos"}), 400
-
-    rut_pasajero = data["rut_pasajero"]
-    monto = float(data["monto"])
-
-    if monto <= 0:
-        return jsonify({"exito": False, "mensaje": "El monto debe ser positivo"}), 400
-
-    deuda = bd.verificar_deuda(rut_pasajero)
-    if not deuda["tiene_deuda"]:
-        return jsonify({"exito": False, "mensaje": "El pasajero no tiene deuda pendiente"}), 400
-
-    if bd.registrar_pago_efectivo(rut_pasajero, monto, request.usuario_rut):
-        nueva_deuda = bd.verificar_deuda(rut_pasajero)
-        return jsonify({
-            "exito": True,
-            "mensaje": f"Pago en efectivo registrado: ${monto}",
-            "deuda_anterior": deuda,
-            "deuda_actual": nueva_deuda,
-        })
-    return jsonify({"exito": False, "mensaje": "Error al registrar pago"}), 500
-
-
 # =====================================================
 # AUTO-CIERRE DE VIAJES
 # =====================================================
@@ -789,7 +747,19 @@ def cerrar_viajes_terminal():
 
     ruta_id = data["ruta_id"]
 
-    resultado = bd.cerrar_viajes_llegada_terminal(ruta_id, PRECIO_TRAMO)
+    # Precalcular tarifas diferenciadas para cada viaje activo
+    viajes_activos = bd.obtener_viajes_activos_por_ruta(ruta_id)
+    terminal = bd.obtener_ultimo_checkpoint_ruta(ruta_id)
+    tramo_terminal = terminal["id"] if terminal else 1
+
+    tarifas_precalculadas = {}
+    for viaje in viajes_activos:
+        tramo_subida = viaje.get("tramo_subida", 1)
+        tarifa_completa = calcular_tarifa_diferenciada(tramo_subida, tramo_terminal, ruta_id)
+        monto_ya = viaje.get("monto_cobrado_subida") or 0.0
+        tarifas_precalculadas[viaje["id"]] = calcular_diferencia_bajada(tarifa_completa, monto_ya)
+
+    resultado = bd.cerrar_viajes_llegada_terminal(ruta_id, PRECIO_TRAMO, tarifas_precalculadas)
 
     bd.registrar_auditoria("CERRAR_TERMINAL", request.usuario_rut,
                            f"ruta={ruta_id} cerrados={resultado['cerrados']}", request.remote_addr)
@@ -831,7 +801,15 @@ def simular_subida():
     if not data:
         return jsonify({"exito": False, "mensaje": "Datos requeridos"}), 400
 
-    rut_pasajero = data.get("rut_pasajero", "11.111.111-1")
+    # Soportar user_id_pasajero o rut_pasajero
+    user_id_pasajero = data.get("user_id_pasajero")
+    if user_id_pasajero is not None:
+        rut_pasajero = bd.obtener_rut_por_id(user_id_pasajero)
+        if not rut_pasajero:
+            return jsonify({"exito": False, "mensaje": "Pasajero no encontrado"}), 404
+    else:
+        rut_pasajero = data.get("rut_pasajero", "11.111.111-1")
+
     bus_id = data.get("bus_id", 1)
     ruta_id = data.get("ruta_id", 1)
     direccion = data.get("direccion", "IDA")
@@ -840,39 +818,50 @@ def simular_subida():
     # Verificar que el pasajero existe y tiene billetera
     billetera = bd.obtener_billetera(rut_pasajero)
     if not billetera:
-        return jsonify({"exito": False, "mensaje": f"Pasajero {rut_pasajero} no tiene billetera"}), 404
+        return jsonify({"exito": False, "mensaje": f"Pasajero no tiene billetera"}), 404
 
     # Verificar que no tenga un viaje activo ya
     viaje_existente = bd.obtener_viaje_activo(rut_pasajero)
     if viaje_existente:
         return jsonify({
             "exito": False,
-            "mensaje": f"El pasajero {rut_pasajero} ya tiene un viaje activo (ID: {viaje_existente['id']})",
+            "mensaje": f"El pasajero ya tiene un viaje activo (ID: {viaje_existente['id']})",
         }), 409
 
-    token_qr = f"B{bus_id}|{ruta_id}|{'I' if direccion == 'IDA' else 'V'}|T{int(datetime.now().timestamp())}"
+    token_qr = f"B{bus_id}|{ruta_id}|{'I' if direccion == 'IDA' else 'V'}|T{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+
+    # Coherente con el flujo real: debitar TARIFA_MINIMA en subida
+    saldo_previo = bd.obtener_saldo(rut_pasajero)
+    monto_subida = float(TARIFA_MINIMA)
+    bd.actualizar_saldo(rut_pasajero, saldo_previo - monto_subida)
+    bd.evaluar_suspension_deuda(rut_pasajero)
 
     viaje_id = bd.insertar_viaje(
         rut_usuario=rut_pasajero,
         id_ruta=ruta_id,
         tramo_subida=tramo_subida,
         token_qr=token_qr,
+        bus_id=bus_id,
+        monto_cobrado_subida=monto_subida,
     )
 
     bd.registrar_auditoria(
         accion="SIMULACION_SUBIDA",
         usuario_rut=request.usuario_rut,
-        detalle=f"Pasajero: {rut_pasajero}, Bus: {bus_id}, Ruta: {ruta_id}, Viaje: {viaje_id}, Tramo: {tramo_subida}",
+        detalle=f"Pasajero: {rut_pasajero}, Bus: {bus_id}, Ruta: {ruta_id}, Viaje: {viaje_id}, Tramo: {tramo_subida}, Cobro inicial: {monto_subida}",
     )
 
     return jsonify({
         "exito": True,
-        "mensaje": f"Viaje simulado creado para {rut_pasajero}",
+        "mensaje": f"Viaje simulado creado para {rut_pasajero}. Cobro inicial ${monto_subida:.0f}",
         "viaje_id": viaje_id,
         "bus_id": bus_id,
         "ruta_id": ruta_id,
         "direccion": direccion,
         "tramo_subida": tramo_subida,
+        "monto_cobrado_subida": monto_subida,
+        "saldo_anterior": saldo_previo,
+        "saldo_nuevo": saldo_previo - monto_subida,
     })
 
 
@@ -887,7 +876,15 @@ def simular_bajada():
     if not data:
         return jsonify({"exito": False, "mensaje": "Datos requeridos"}), 400
 
-    rut_pasajero = data.get("rut_pasajero", request.usuario_rut)
+    # Soportar user_id_pasajero o rut_pasajero
+    user_id_pasajero = data.get("user_id_pasajero")
+    if user_id_pasajero is not None:
+        rut_pasajero = bd.obtener_rut_por_id(user_id_pasajero)
+        if not rut_pasajero:
+            return jsonify({"exito": False, "mensaje": "Pasajero no encontrado"}), 404
+    else:
+        rut_pasajero = data.get("rut_pasajero", request.usuario_rut)
+
     tramo_bajada = data.get("tramo_bajada", 400)  # Nodo 400 por defecto
 
     viaje = bd.obtener_viaje_activo(rut_pasajero)
@@ -897,9 +894,20 @@ def simular_bajada():
     if viaje["estado"] != "en_curso":
         return jsonify({"exito": False, "mensaje": "Este viaje ya fue finalizado"}), 409
 
-    # Calcular nodos recorridos basándose en tramos reales
+    # Validar dirección y progresión de nodos (doble barrera anti-fraude)
+    direccion_sim = data.get("direccion")
+    if direccion_sim:
+        permitido, msg, _ = bd.validar_direccion_y_nodo(rut_pasajero, direccion_sim, tramo_bajada)
+        if not permitido:
+            return jsonify({"exito": False, "mensaje": msg}), 400
+
+    # Calcular nodos recorridos basándose en tramos reales (sin abs — dirección importa)
     tramo_subida = viaje.get("tramo_subida", 1)
-    nodos_recorridos = abs(tramo_bajada - tramo_subida)
+    direccion_viaje = bd.extraer_direccion_del_token(viaje.get("token_qr", ""))
+    if direccion_viaje == "VUELTA":
+        nodos_recorridos = tramo_subida - tramo_bajada
+    else:
+        nodos_recorridos = tramo_bajada - tramo_subida
     if nodos_recorridos < 1:
         nodos_recorridos = 1
 
@@ -911,23 +919,20 @@ def simular_bajada():
     )
     bd._conexion.commit()
 
-    tarifa_calculada = nodos_recorridos * PRECIO_TRAMO
-    if nodos_recorridos < UMBRAL_TRAMOS_MINIMOS:
-        tarifa_final = max(tarifa_calculada, TARIFA_MINIMA)
-    else:
-        tarifa_final = tarifa_calculada
+    # Tarifa real (simulación) y cobro extra = diferencia vs subida
+    tarifa_real = calcular_tarifa_simulacion(nodos_recorridos)
+    monto_ya = viaje.get("monto_cobrado_subida") or 0.0
+    tarifa_final = calcular_diferencia_bajada(tarifa_real, monto_ya)
 
     saldo_anterior = bd.obtener_saldo(rut_pasajero)
 
-    if saldo_anterior < tarifa_final:
-        return jsonify({
-            "exito": False,
-            "mensaje": f"Saldo insuficiente. Necesitas ${tarifa_final}, tienes ${saldo_anterior}",
-            "saldo_actual": saldo_anterior,
-            "tarifa_requerida": tarifa_final,
-        }), 400
-
-    bd.actualizar_saldo(rut_pasajero, saldo_anterior - tarifa_final)
+    if tarifa_final > 0:
+        nuevo_saldo = saldo_anterior - tarifa_final
+        es_deuda = nuevo_saldo < 0
+        bd.actualizar_saldo(rut_pasajero, nuevo_saldo)
+    else:
+        nuevo_saldo = saldo_anterior
+        es_deuda = False
 
     bd.finalizar_viaje(
         viaje_id=viaje["id"],
@@ -935,22 +940,28 @@ def simular_bajada():
         nodos_recorridos=nodos_recorridos,
     )
 
-    tarifa_id = bd.crear_tarifa(
-        id_viaje=viaje["id"],
-        tramos_recorridos=nodos_recorridos,
-        costo_tramo=tarifa_final,
-    )
+    if tarifa_final > 0:
+        tarifa_id = bd.crear_tarifa(
+            id_viaje=viaje["id"],
+            tramos_recorridos=nodos_recorridos,
+            costo_tramo=tarifa_final,
+        )
 
-    transaccion = Transaccion(
-        id_tarifa=tarifa_id,
-        rut_usuario=rut_pasajero,
-        monto=tarifa_final,
-        saldo_pendiente=saldo_anterior - tarifa_final,
-        tipo="pago_viaje",
-        timestamp_dispositivo=datetime.now().isoformat(),
-        fecha_pago=datetime.now().isoformat(),
-    )
-    bd.crear_transaccion(transaccion)
+        transaccion = Transaccion(
+            id_tarifa=tarifa_id,
+            rut_usuario=rut_pasajero,
+            monto=tarifa_final,
+            saldo_pendiente=nuevo_saldo,
+            tipo="deuda_viaje" if es_deuda else "pago_viaje",
+            datos=f"tarifa_real={tarifa_real} monto_ya_cobrado={monto_ya}",
+            timestamp_dispositivo=ahora_cl().isoformat(),
+            fecha_pago=ahora_cl().isoformat() if not es_deuda else None,
+            fecha_deuda=ahora_cl().isoformat() if es_deuda else None,
+        )
+        bd.crear_transaccion(transaccion)
+
+        # Actualizar suspensión por deuda según el nuevo saldo
+        bd.evaluar_suspension_deuda(rut_pasajero)
 
     bd.registrar_auditoria(
         accion="SIMULACION_BAJADA",

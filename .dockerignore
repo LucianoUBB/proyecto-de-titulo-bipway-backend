@@ -4,14 +4,20 @@ __pycache__/
 .git
 .gitignore
 .env
+.env.*
+*.env
 *.db
 *.db-shm
 *.db-wal
 logs/
+data/
 .vscode/
 .idea/
 prototipo_dart/
 test_unitarios/
+test_nfc/
+legacy/
+docs/
 api/__pycache__/
 api/.pytest_cache/
 api/pruebas/
@@ -20,3 +26,14 @@ test_debug.db
 cleanup.py
 update_saldos.py
 README.md
+
+# Basura de la raíz y reportes
+fix_output.txt
+test_output.txt
+test_results.txt
+fix_viaje.py
+run_tests.py
+pytest_*.txt
+reporte_pruebas.html
+.coverage
+.pytest_cache/

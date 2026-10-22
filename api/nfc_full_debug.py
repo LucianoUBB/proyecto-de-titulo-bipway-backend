@@ -21,9 +21,11 @@ API_BASE = "http://localhost:5000/api"
 
 
 def get_token():
+    nfc_rut = os.environ.get("NFC_RUT", "99.999.999-9")
+    nfc_password = os.environ.get("NFC_PASSWORD", "test123")
     try:
         r = requests.post(f"{API_BASE}/login", json={
-            "rut": "99.999.999-9", "password": "test123"
+            "rut": nfc_rut, "password": nfc_password
         }, timeout=5)
         if r.status_code == 200 and r.json().get('exito'):
             return r.json().get('token')

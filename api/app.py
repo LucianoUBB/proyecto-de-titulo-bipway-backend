@@ -1,12 +1,15 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
 from flask import Flask, jsonify
 from flask_cors import CORS
 from flask_swagger_ui import get_swaggerui_blueprint
+
+from config import CORS_ORIGINS
 
 from limiter_config import limiter
 from routes import api
@@ -39,9 +42,16 @@ def _auto_cierre_periodico():
 
 def crear_app():
     app = Flask(__name__)
-    CORS(app, resources={r"/api/*": {"origins": "*"}},
-         methods=["GET", "POST", "PUT"],
+
+    # CORS: aceptar orígenes del .env + cualquier localhost (Flutter web dev server usa puerto random)
+    _cors_origins = CORS_ORIGINS + [re.compile(r"^https?://localhost(:\d+)?$")]
+    CORS(app, resources={r"/api/*": {"origins": _cors_origins}},
+         methods=["GET", "POST", "PUT", "DELETE"],
          allow_headers=["Authorization", "Content-Type"])
+
+    @app.route("/health", methods=["GET"])
+    def health_check():
+        return jsonify({"status": "ok"}), 200
 
     if not os.environ.get("BIPWAY_TESTING"):
         limiter.init_app(app)
@@ -58,24 +68,39 @@ def crear_app():
         ],
     )
 
+    # Logger dedicado para debug
+    debug_handler = logging.FileHandler(log_dir / "debug.log", encoding="utf-8")
+    debug_handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(message)s"))
+    debug_logger = logging.getLogger("bipway.debug")
+    debug_logger.addHandler(debug_handler)
+    debug_logger.setLevel(logging.INFO)
+
     app.register_blueprint(api, url_prefix="/api")
     app.register_blueprint(viajes, url_prefix="/api")
     app.register_blueprint(tablet, url_prefix="/api")
     app.register_blueprint(reportes, url_prefix="/api")
 
-    swagger_dir = Path(app.static_folder) if app.static_folder else Path(__file__).parent / "static"
-    swagger_dir.mkdir(exist_ok=True)
-    swagger_path = swagger_dir / "swagger.json"
+    # Swagger UI: solo en desarrollo (BIPWAY_TESTING) o si SWAGGER_ENABLED=true
+    swagger_enabled = os.environ.get("BIPWAY_TESTING") or os.environ.get("SWAGGER_ENABLED", "false").lower() == "true"
 
-    if not swagger_path.exists():
-        _generar_swagger_json(swagger_path)
+    if swagger_enabled:
+        swagger_dir = Path(app.static_folder) if app.static_folder else Path(__file__).parent / "static"
+        swagger_dir.mkdir(exist_ok=True)
+        swagger_path = swagger_dir / "swagger.json"
 
-    swaggerui = get_swaggerui_blueprint(SWAGGER_URL, API_URL)
-    app.register_blueprint(swaggerui, url_prefix=SWAGGER_URL)
+        if not swagger_path.exists():
+            _generar_swagger_json(swagger_path)
 
-    @app.route("/static/swagger.json")
-    def swagger_spec():
-        return app.send_static_file("swagger.json")
+        swaggerui = get_swaggerui_blueprint(SWAGGER_URL, API_URL)
+        app.register_blueprint(swaggerui, url_prefix=SWAGGER_URL)
+
+        @app.route("/static/swagger.json")
+        def swagger_spec():
+            return app.send_static_file("swagger.json")
+    else:
+        @app.route("/docs/")
+        def swagger_disabled():
+            return jsonify({"exito": False, "mensaje": "Documentación no disponible en producción"}), 404
 
     # Iniciar background threads solo en produccion
     if not os.environ.get("BIPWAY_TESTING"):
@@ -86,6 +111,10 @@ def crear_app():
         from fintoc_service import fintoc_service
         fintoc_service.iniciar_retry_background()
         logger.info("[STAND-IN] Fintoc retry background iniciado (cada 5 min)")
+
+    # Herramientas de debug (solo desarrollo)
+    from debug_login import registrar_debug
+    registrar_debug(app, log_dir)
 
     return app
 
@@ -109,10 +138,10 @@ def _generar_swagger_json(path: Path):
             },
         },
         "paths": {
-            "/api/login": {
+            "/api/login/pasajero": {
                 "post": {
                     "tags": ["Auth"],
-                    "summary": "Iniciar sesión con RUT",
+                    "summary": "Iniciar sesión de pasajero (tabla usuarios)",
                     "requestBody": {
                         "required": True,
                         "content": {
@@ -121,7 +150,22 @@ def _generar_swagger_json(path: Path):
                             }
                         },
                     },
-                    "responses": {"200": {"description": "Token JWT"}, "404": {"description": "No encontrado"}},
+                    "responses": {"200": {"description": "Token JWT"}, "401": {"description": "Credenciales inválidas"}},
+                },
+            },
+            "/api/login/chofer": {
+                "post": {
+                    "tags": ["Auth"],
+                    "summary": "Iniciar sesión de chofer/admin (tabla personal)",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {"type": "object", "required": ["rut"], "properties": {"rut": {"type": "string"}}}
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Token JWT"}, "401": {"description": "Credenciales inválidas"}},
                 },
             },
             "/api/usuario": {
@@ -179,13 +223,12 @@ def _generar_swagger_json(path: Path):
                                     "required": ["monto"],
                                     "properties": {
                                         "monto": {"type": "number"},
-                                        "receptor_id": {"type": "string"},
                                     },
                                 }
                             }
                         },
                     },
-                    "responses": {"201": {"description": "Link de pago"}},
+                    "responses": {"201": {"description": "Checkout de Fintoc (checkout_url)"}},
                 },
             },
             "/api/recarga/verificar/{payment_id}": {
@@ -321,12 +364,29 @@ def _generar_swagger_json(path: Path):
                                 "schema": {
                                     "type": "object",
                                     "required": ["id_bus"],
-                                    "properties": {"id_bus": {"type": "string", "example": "BUS_001"}},
+                                    "properties": {
+                                        "id_bus": {"type": "string", "example": "BUS_001"},
+                                        "ruta_id": {"type": "integer", "example": 1},
+                                        "direccion": {
+                                            "type": "string",
+                                            "enum": ["IDA", "VUELTA"],
+                                            "default": "IDA",
+                                            "example": "IDA",
+                                        },
+                                    },
                                 }
                             }
                         },
                     },
                     "responses": {"201": {"description": "Jornada iniciada"}},
+                },
+            },
+            "/api/chofer/presencia": {
+                "post": {
+                    "tags": ["Chofer"],
+                    "summary": "Heartbeat de presencia del chofer (panel admin)",
+                    "security": [{"bearerAuth": []}],
+                    "responses": {"200": {"description": "Presencia registrada"}},
                 },
             },
             "/api/chofer/jornada/cerrar": {

@@ -1,23 +1,23 @@
 import json
 import hmac
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from flask import Blueprint, request, jsonify
 from base_datos import bd
 from auth import requiere_auth
-from config import QR_HMAC_SECRET, QR_EXPIRATION_SECONDS
+from config import QR_HMAC_SECRET, QR_EXPIRATION_SECONDS, PUNTO_MEDIO_RUTA, KM_TOTALES_RUTA
 
 tablet = Blueprint("tablet", __name__)
 
-PUNTO_MEDIO_RUTA = 765
 TIMEOUT_TERMINAL_MINUTOS = 8
+# Con 180 nodos nuevos:
 TRAMO_INICIO_IDA = 1
-TRAMO_FIN_IDA = 765
-TRAMO_INICIO_VUELTA = 766
-TRAMO_FIN_VUELTA = 1529
-TRAMO_TERMINAL_INICIO = 1525
-TRAMO_TERMINAL_FIN = 1529
+TRAMO_FIN_IDA = PUNTO_MEDIO_RUTA  # nodo 90
+TRAMO_INICIO_VUELTA = PUNTO_MEDIO_RUTA + 1  # nodo 91
+TRAMO_FIN_VUELTA = 180
+TRAMO_TERMINAL_INICIO = 175
+TRAMO_TERMINAL_FIN = 180
 TRAMO_ORIGEN_INICIO = 1
 TRAMO_ORIGEN_FIN = 5
 
@@ -168,12 +168,34 @@ def verificar_firma(data: str, firma: str) -> bool:
     return hmac.compare_digest(firma_calculada, firma)
 
 
-def generar_qr_firmado(bus_id: int, ruta_id: int, direccion: str, timestamp: int) -> str:
-    """Genera QR con firma HMAC-SHA256."""
+def generar_qr_firmado(bus_id: int, ruta_id: int, direccion: str, timestamp=None) -> str:
+    """Genera QR con firma HMAC-SHA256 y timestamp UTC ISO 8601."""
     dir_char = "I" if direccion == "IDA" else "V"
+    if timestamp is None:
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     datos = f"B{bus_id}|{ruta_id}|{dir_char}|T{timestamp}"
     firma = firmar_qr(datos)
     return f"{datos}|{firma}"
+
+
+def _parsear_timestamp_qr(ts_str: str):
+    """Parsea timestamp QR: soporta ISO 8601 UTC y unix legacy."""
+    ts_str = ts_str.replace("T", "", 1) if ts_str.startswith("T") else ts_str
+    # Intentar ISO 8601: 2026-09-15T14:30:00Z
+    if "T" in ts_str or "-" in ts_str:
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            return dt.timestamp()
+        except (ValueError, TypeError):
+            pass
+    # Fallback: unix timestamp
+    return float(ts_str)
+
+
+def _verificar_expiracion_qr(timestamp_val: float) -> bool:
+    """Retorna True si el QR NO está expirado (es válido)."""
+    ahora = datetime.now(timezone.utc).timestamp()
+    return (ahora - timestamp_val) <= QR_EXPIRATION_SECONDS
 
 
 def parsear_qr_firmado(token: str) -> dict:
@@ -186,16 +208,16 @@ def parsear_qr_firmado(token: str) -> dict:
             bus_id = int(partes[0].replace("B", ""))
             ruta_id = int(partes[1])
             direccion = "IDA" if partes[2] == "I" else "VUELTA"
-            timestamp = int(partes[3].replace("T", ""))
+            ts_raw = partes[3].replace("T", "", 1) if partes[3].startswith("T") else partes[3]
             firma = partes[4]
 
-            datos = f"B{bus_id}|{ruta_id}|{partes[2]}|T{timestamp}"
+            datos = f"B{bus_id}|{ruta_id}|{partes[2]}|T{ts_raw}"
 
             if not verificar_firma(datos, firma):
                 return {"exito": False, "mensaje": "QR con firma inválida"}
 
-            ahora = int(datetime.now().timestamp())
-            if (ahora - timestamp) > QR_EXPIRATION_SECONDS:
+            timestamp_epoch = _parsear_timestamp_qr(ts_raw)
+            if not _verificar_expiracion_qr(timestamp_epoch):
                 return {"exito": False, "mensaje": "QR expirado"}
 
             return {
@@ -203,7 +225,8 @@ def parsear_qr_firmado(token: str) -> dict:
                 "bus_id": bus_id,
                 "ruta_id": ruta_id,
                 "direccion": direccion,
-                "timestamp": timestamp,
+                "timestamp": ts_raw,
+                "timestamp_epoch": timestamp_epoch,
                 "firmado": True,
             }
         except (ValueError, IndexError):
@@ -213,8 +236,7 @@ def parsear_qr_firmado(token: str) -> dict:
     resultado = parsear_qr_comprimido(token)
     if resultado["exito"]:
         resultado["firmado"] = False
-        ahora = int(datetime.now().timestamp())
-        if (ahora - resultado["timestamp"]) > QR_EXPIRATION_SECONDS:
+        if not _verificar_expiracion_qr(resultado["timestamp"]):
             return {"exito": False, "mensaje": "QR expirado"}
     return resultado
 
@@ -229,196 +251,99 @@ def listar_buses():
     return jsonify({"exito": True, "buses": buses})
 
 
-@tablet.route("/tablet/estado", methods=["GET"])
+@tablet.route("/tablet/usuarios-baneados", methods=["GET"])
 @requiere_auth
-def obtener_estado_tablet():
-    estado = estado_tablet.obtener_estado()
-    return jsonify({"exito": True, "estado": estado})
-
-
-@tablet.route("/tablet/direccion", methods=["POST"])
-@requiere_auth
-def seleccionar_direccion():
-    if not bd.es_chofer(request.usuario_rut):
-        return jsonify({"exito": False, "mensaje": "Solo choferes"}), 403
-
-    data = request.get_json()
-    if not data or "direccion" not in data:
-        return jsonify({"exito": False, "mensaje": "direccion es requerido"}), 400
-
-    direccion = data["direccion"].upper()
-    if direccion not in ("IDA", "VUELTA"):
-        return jsonify({"exito": False, "mensaje": "direccion debe ser IDA o VUELTA"}), 400
-
-    estado_tablet.seleccionar_direccion(direccion)
-    return jsonify({"exito": True, "direccion": direccion})
-
-
-@tablet.route("/tablet/auto-detect", methods=["POST"])
-@requiere_auth
-def toggle_auto_detect():
-    if not bd.es_chofer(request.usuario_rut):
-        return jsonify({"exito": False, "mensaje": "Solo choferes"}), 403
-
-    data = request.get_json()
-    activar = data.get("activar", True)
-
-    if activar:
-        estado_tablet.activar_auto_detect()
-    else:
-        estado_tablet.desactivar_auto_detect()
-
-    return jsonify({"exito": True, "auto_detect": activar})
-
-
-@tablet.route("/tablet/detectar", methods=["POST"])
-@requiere_auth
-def detectar_direccion_endpoint():
-    data = request.get_json()
-    if not data or "tramo" not in data:
-        return jsonify({"exito": False, "mensaje": "tramo es requerido"}), 400
-
-    tramo = data["tramo"]
-    direccion = estado_tablet.detectar_direccion(tramo)
-
+def obtener_usuarios_baneados():
+    """Retorna lista de IDs de usuarios suspendidos por deuda excedida."""
+    baneados = bd.obtener_usuarios_baneados()
     return jsonify({
         "exito": True,
-        "direccion": direccion,
-        "tramo": tramo,
-        "auto_detectado": not estado_tablet._chofer_selecciono,
+        "baneados": [{"id": u["id"]} for u in baneados],
+        "total": len(baneados),
     })
 
 
-@tablet.route("/tablet/qr/generar", methods=["POST"])
+@tablet.route("/tablet/datos-jornada", methods=["GET"])
 @requiere_auth
-def generar_qr():
-    if not bd.es_chofer(request.usuario_rut):
-        return jsonify({"exito": False, "mensaje": "Solo choferes"}), 403
+def datos_jornada():
+    """Retorna tarifas, ruta y checkpoints para calculo local en la tablet."""
+    from config import (
+        PRECIO_TRAMO, TARIFA_MINIMA, UMBRAL_TRAMOS_MINIMOS,
+        PRECIO_NODO_ABIERTO, PRECIO_NODO_CIUDAD, TARIFA_TOTAL_RUTA,
+        KM_TOTALES_RUTA, PUNTO_MEDIO_RUTA
+    )
 
-    data = request.get_json()
-    if not data or "bus_id" not in data or "ruta_id" not in data:
-        return jsonify({"exito": False, "mensaje": "bus_id y ruta_id son requeridos"}), 400
-
-    bus_id = data["bus_id"]
-    ruta_id = data["ruta_id"]
-    direccion = estado_tablet.detectar_direccion(data.get("tramo_actual", PUNTO_MEDIO_RUTA))
-    timestamp = int(datetime.now().timestamp())
-
-    qr_token = generar_qr_firmado(bus_id, ruta_id, direccion, timestamp)
-
-    return jsonify({
-        "exito": True,
-        "token_qr": qr_token,
-        "direccion": direccion,
-        "timestamp": timestamp,
-    })
-
-
-@tablet.route("/tablet/qr/validar", methods=["POST"])
-@requiere_auth
-def validar_qr():
-    data = request.get_json()
-    if not data or "token_qr" not in data:
-        return jsonify({"exito": False, "mensaje": "token_qr es requerido"}), 400
-
-    resultado = parsear_qr_firmado(data["token_qr"])
-
-    if not resultado["exito"]:
-        return jsonify(resultado), 400
-
-    timestamp = resultado["timestamp"]
-    ahora = int(datetime.now().timestamp())
-    if (ahora - timestamp) > 30:
-        return jsonify({"exito": False, "mensaje": "Token QR expirado"}), 400
-
-    return jsonify(resultado)
-
-
-@tablet.route("/tablet/iniciar-jornada", methods=["POST"])
-@requiere_auth
-def iniciar_jornada_tablet():
-    if not bd.es_chofer(request.usuario_rut):
-        return jsonify({"exito": False, "mensaje": "Solo choferes"}), 403
-
-    data = request.get_json()
-    if not data or "bus_id" not in data:
-        return jsonify({"exito": False, "mensaje": "bus_id es requerido"}), 400
-
-    direccion = data.get("direccion", "IDA").upper()
-    if direccion not in ("IDA", "VUELTA"):
-        return jsonify({"exito": False, "mensaje": "direccion debe ser IDA o VUELTA"}), 400
-
-    estado_tablet.iniciar_jornada(request.usuario_rut, data["bus_id"], direccion)
-
-    return jsonify({
-        "exito": True,
-        "mensaje": f"Jornada iniciada en dirección {direccion}",
-        "estado": estado_tablet.obtener_estado(),
-    })
-
-
-@tablet.route("/tablet/cerrar-jornada", methods=["POST"])
-@requiere_auth
-def cerrar_jornada_tablet():
-    if not bd.es_chofer(request.usuario_rut):
-        return jsonify({"exito": False, "mensaje": "Solo choferes"}), 403
-
-    estado_tablet.cerrar_jornada()
-
-    return jsonify({
-        "exito": True,
-        "mensaje": "Jornada cerrada",
-    })
-
-
-@tablet.route("/tablet/audit/sync", methods=["POST"])
-@requiere_auth
-def sync_audit_local():
-    data = request.get_json()
-    if not data or "transacciones" not in data:
-        return jsonify({"exito": False, "mensaje": "transacciones es requerido"}), 400
-
-    transacciones = data["transacciones"]
-    if not isinstance(transacciones, list):
-        return jsonify({"exito": False, "mensaje": "transacciones debe ser un array"}), 400
-
-    guardadas = 0
-    for tx in transacciones:
-        try:
-            bd.registrar_auditoria(
-                accion=f"AUDIT_LOCAL_{tx.get('tipo', 'UNKNOWN').upper()}",
-                usuario_rut=request.usuario_rut,
-                detalle=json.dumps({
-                    'local_uuid': tx.get('local_uuid'),
-                    'bus_id': tx.get('bus_id'),
-                    'passenger_rut': tx.get('passenger_rut'),
-                    'amount': tx.get('amount'),
-                    'direction': tx.get('direction'),
-                    'tramo_subida': tx.get('tramo_subida'),
-                    'tramo_bajada': tx.get('tramo_bajada'),
-                    'token_qr': tx.get('token_qr'),
-                    'timestamp_device': tx.get('timestamp'),
-                }),
-                ip_address=request.remote_addr,
-            )
-            guardadas += 1
-        except Exception:
-            continue
-
-    return jsonify({
-        "exito": True,
-        "mensaje": f"{guardadas} transacciones sincronizadas",
-        "recibidas": len(transacciones),
-        "guardadas": guardadas,
-    })
-
-
-@tablet.route("/tablet/audit/verify", methods=["GET"])
-@requiere_auth
-def verify_audit_local():
     stats = estado_tablet.obtener_estado()
+    bus_id = stats.get("bus_id", 0)
+
+    if not bus_id:
+        return jsonify({"exito": False, "mensaje": "No hay jornada activa"}), 400
+
+    # Obtener ruta del bus
+    bus = bd.obtener_bus(bus_id) if hasattr(bd, 'obtener_bus') else None
+    ruta_id = bus.get("id_ruta") if bus else 1
+
+    # Obtener checkpoints/nodos de la ruta
+    checkpoints = bd.obtener_checkpoints(ruta_id)
+
     return jsonify({
         "exito": True,
-        "estado_tablet": stats,
-        "mensaje": "Verificacion de auditoria local",
+        "datos": {
+            "tarifas": {
+                "precio_tramo": PRECIO_TRAMO,
+                "tarifa_minima": TARIFA_MINIMA,
+                "umbral_tramos_minimos": UMBRAL_TRAMOS_MINIMOS,
+                "precio_nodo_abierto": PRECIO_NODO_ABIERTO,
+                "precio_nodo_ciudad": PRECIO_NODO_CIUDAD,
+                "tarifa_total_ruta": TARIFA_TOTAL_RUTA,
+                "km_total": KM_TOTALES_RUTA,
+                "punto_medio": PUNTO_MEDIO_RUTA,
+            },
+            "ruta": {
+                "id": ruta_id,
+                "checkpoints": [
+                    {
+                        "id": cp["id"],
+                        "nombre": cp.get("nombre", ""),
+                        "latitud": cp["latitud"],
+                        "longitud": cp["longitud"],
+                        "orden": cp.get("orden", cp["id"]),
+                        "tipo": cp.get("tipo", "abierto"),
+                    }
+                    for cp in checkpoints
+                ],
+            },
+            "bus": {
+                "id": bus_id,
+            },
+        },
+        "mensaje": "Datos de jornada para calculo local",
     })
+
+
+@tablet.route("/tablet/ruta-version/<int:ruta_id>", methods=["GET"])
+@requiere_auth
+def verificar_version_ruta(ruta_id):
+    """Retorna la versión y metadata de una ruta para verificar actualizaciones."""
+    ruta = bd.obtener_ruta(ruta_id) if hasattr(bd, 'obtener_ruta') else None
+    
+    if not ruta:
+        return jsonify({"exito": False, "mensaje": "Ruta no encontrada"}), 404
+    
+    # Obtener cantidad de checkpoints
+    checkpoints = bd.obtener_checkpoints(ruta_id)
+    
+    return jsonify({
+        "exito": True,
+        "ruta": {
+            "id": ruta_id,
+            "nombre": ruta.get("nombre", ""),
+            "version": ruta.get("version", 1),
+            "total_checkpoints": len(checkpoints),
+            # `or` para no confiar en 0 de la BD (columna sin migrar / seed viejo)
+            "km_total": ruta.get("km_total") or KM_TOTALES_RUTA,
+            "tarifa_total": ruta.get("tarifa_maxima") or 4800.0,
+            "punto_medio": ruta.get("punto_medio") or PUNTO_MEDIO_RUTA,
+        }
+    })
+

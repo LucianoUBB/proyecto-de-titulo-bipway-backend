@@ -1,11 +1,40 @@
 from flask import Blueprint, request, jsonify, send_file
 from datetime import datetime, timedelta
 from io import BytesIO
+import re
 
 from base_datos import bd
 from auth import requiere_auth
+from config import ahora_cl
 
 reportes = Blueprint("reportes", __name__)
+
+# Validación de querystring: falla temprana (defensa en profundidad). Los valores
+# igual van como parámetros `?` a SQLite, pero un formato estricto evita basura.
+_RE_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_RE_ANIO = re.compile(r"^\d{4}$")
+
+
+def _fecha_query(param: str, defecto: str) -> str | None:
+    """Valor del querystring: defecto si no viene; None si el formato o la fecha no son válidos."""
+    valor = request.args.get(param)
+    if valor is None:
+        return defecto
+    if not _RE_FECHA.match(valor):
+        return None
+    try:
+        datetime.strptime(valor, "%Y-%m-%d")  # fecha real de calendario (mes 13 / día 99 → None)
+    except ValueError:
+        return None
+    return valor
+
+
+def _anio_query(param: str, defecto: str) -> str | None:
+    """Igual que _fecha_query pero exige AAAA."""
+    valor = request.args.get(param)
+    if valor is None:
+        return defecto
+    return valor if _RE_ANIO.match(valor) else None
 
 
 def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
@@ -14,7 +43,8 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
     # Total viajes completados en el rango
     cursor.execute(
         """SELECT COUNT(*) as total_viajes,
-                  COALESCE(SUM(CASE WHEN t.costo_tramo IS NOT NULL THEN t.costo_tramo ELSE 0 END), 0) as ingresos_totales,
+                  COALESCE(SUM(CASE WHEN t.costo_tramo IS NOT NULL THEN t.costo_tramo ELSE 0 END), 0)
+                    + COALESCE(SUM(v.monto_cobrado_subida), 0) as ingresos_totales,
                   COUNT(DISTINCT v.rut_usuario) as pasajeros_unicos
            FROM viajes v
            LEFT JOIN tarifa t ON t.id_viaje = v.id
@@ -29,7 +59,8 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
     cursor.execute(
         """SELECT DATE(v.fecha_hora_inicio) as dia,
                   COUNT(*) as viajes,
-                  COALESCE(SUM(CASE WHEN t.costo_tramo IS NOT NULL THEN t.costo_tramo ELSE 0 END), 0) as ingresos
+                  COALESCE(SUM(CASE WHEN t.costo_tramo IS NOT NULL THEN t.costo_tramo ELSE 0 END), 0)
+                    + COALESCE(SUM(v.monto_cobrado_subida), 0) as ingresos
            FROM viajes v
            LEFT JOIN tarifa t ON t.id_viaje = v.id
            WHERE v.estado = 'completado'
@@ -45,7 +76,8 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
     cursor.execute(
         """SELECT r.nombre as ruta,
                   COUNT(*) as viajes,
-                  COALESCE(SUM(CASE WHEN t.costo_tramo IS NOT NULL THEN t.costo_tramo ELSE 0 END), 0) as ingresos
+                  COALESCE(SUM(CASE WHEN t.costo_tramo IS NOT NULL THEN t.costo_tramo ELSE 0 END), 0)
+                    + COALESCE(SUM(v.monto_cobrado_subida), 0) as ingresos
            FROM viajes v
            LEFT JOIN tarifa t ON t.id_viaje = v.id
            LEFT JOIN rutas r ON r.id = v.id_ruta
@@ -95,7 +127,7 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
         },
         "por_dia": por_dia,
         "por_ruta": por_ruta,
-        "generado_en": datetime.now().isoformat(),
+        "generado_en": ahora_cl().isoformat(),
     }
 
 
@@ -105,8 +137,10 @@ def reporte_diario_json():
     if not bd.es_admin(request.usuario_rut):
         return jsonify({"exito": False, "mensaje": "Solo administradores pueden generar reportes"}), 403
 
-    fecha_inicio = request.args.get("inicio", datetime.now().strftime("%Y-%m-%d"))
-    fecha_fin = request.args.get("fin", datetime.now().strftime("%Y-%m-%d"))
+    fecha_inicio = _fecha_query("inicio", ahora_cl().strftime("%Y-%m-%d"))
+    fecha_fin = _fecha_query("fin", ahora_cl().strftime("%Y-%m-%d"))
+    if fecha_inicio is None or fecha_fin is None:
+        return jsonify({"exito": False, "mensaje": "Fecha inválida (usar YYYY-MM-DD)"}), 400
 
     datos = _obtener_datos_reporte(fecha_inicio, fecha_fin)
 
@@ -122,8 +156,10 @@ def reporte_diario_pdf():
     if not bd.es_admin(request.usuario_rut):
         return jsonify({"exito": False, "mensaje": "Solo administradores pueden generar reportes"}), 403
 
-    fecha_inicio = request.args.get("inicio", datetime.now().strftime("%Y-%m-%d"))
-    fecha_fin = request.args.get("fin", datetime.now().strftime("%Y-%m-%d"))
+    fecha_inicio = _fecha_query("inicio", ahora_cl().strftime("%Y-%m-%d"))
+    fecha_fin = _fecha_query("fin", ahora_cl().strftime("%Y-%m-%d"))
+    if fecha_inicio is None or fecha_fin is None:
+        return jsonify({"exito": False, "mensaje": "Fecha inválida (usar YYYY-MM-DD)"}), 400
 
     datos = _obtener_datos_reporte(fecha_inicio, fecha_fin)
 
@@ -257,8 +293,10 @@ def reporte_zonas():
 
     from config import ZONAS_REFERENCIA
 
-    fecha_inicio = request.args.get("inicio", datetime.now().strftime("%Y-%m-%d"))
-    fecha_fin = request.args.get("fin", datetime.now().strftime("%Y-%m-%d"))
+    fecha_inicio = _fecha_query("inicio", ahora_cl().strftime("%Y-%m-%d"))
+    fecha_fin = _fecha_query("fin", ahora_cl().strftime("%Y-%m-%d"))
+    if fecha_inicio is None or fecha_fin is None:
+        return jsonify({"exito": False, "mensaje": "Fecha inválida (usar YYYY-MM-DD)"}), 400
 
     zonas = bd.estadisticas_por_zona(fecha_inicio, fecha_fin, ZONAS_REFERENCIA)
     rutas_populares = bd.rutas_populares(fecha_inicio, fecha_fin, ZONAS_REFERENCIA)
@@ -272,6 +310,93 @@ def reporte_zonas():
             "periodo": {"inicio": fecha_inicio, "fin": fecha_fin},
             "zonas": zonas,
             "rutas_populares": rutas_populares,
-            "generado_en": datetime.now().isoformat(),
+            "generado_en": ahora_cl().isoformat(),
+        },
+    })
+
+
+# =====================================================
+# REPORTES DE RECAUDACION POR BUS
+# =====================================================
+
+@reportes.route("/reportes/diario/bus", methods=["GET"])
+@requiere_auth
+def reporte_diario_por_bus():
+    """Recaudación diaria desglosada por bus. Filtro opcional: bus_id."""
+    if not bd.es_admin(request.usuario_rut):
+        return jsonify({"exito": False, "mensaje": "Solo administradores"}), 403
+
+    fecha_inicio = _fecha_query("inicio", ahora_cl().strftime("%Y-%m-%d"))
+    fecha_fin = _fecha_query("fin", ahora_cl().strftime("%Y-%m-%d"))
+    if fecha_inicio is None or fecha_fin is None:
+        return jsonify({"exito": False, "mensaje": "Fecha inválida (usar YYYY-MM-DD)"}), 400
+    bus_id = request.args.get("bus_id", type=int)
+
+    datos = bd.recaudacion_diaria_por_bus(fecha_inicio, fecha_fin, bus_id)
+
+    bd.registrar_auditoria("REPORTE_DIARIO_BUS", request.usuario_rut,
+                           f"periodo={fecha_inicio} a {fecha_fin} bus={bus_id}", request.remote_addr)
+
+    return jsonify({
+        "exito": True,
+        "reporte": {
+            "periodo": {"inicio": fecha_inicio, "fin": fecha_fin},
+            "datos": datos,
+            "generado_en": ahora_cl().isoformat(),
+        },
+    })
+
+
+@reportes.route("/reportes/mensual/bus", methods=["GET"])
+@requiere_auth
+def reporte_mensual_por_bus():
+    """Recaudación mensual desglosada por bus para un año."""
+    if not bd.es_admin(request.usuario_rut):
+        return jsonify({"exito": False, "mensaje": "Solo administradores"}), 403
+
+    anio = _anio_query("anio", ahora_cl().strftime("%Y"))
+    bus_id = request.args.get("bus_id", type=int)
+    if anio is None:
+        return jsonify({"exito": False, "mensaje": "Año inválido (usar AAAA)"}), 400
+
+    datos = bd.recaudacion_mensual_por_bus(anio, bus_id)
+
+    bd.registrar_auditoria("REPORTE_MENSUAL_BUS", request.usuario_rut,
+                           f"anio={anio} bus={bus_id}", request.remote_addr)
+
+    return jsonify({
+        "exito": True,
+        "reporte": {
+            "anio": anio,
+            "datos": datos,
+            "generado_en": ahora_cl().isoformat(),
+        },
+    })
+
+
+@reportes.route("/reportes/anual/bus", methods=["GET"])
+@requiere_auth
+def reporte_anual_por_bus():
+    """Recaudación anual desglosada por bus en un rango de años."""
+    if not bd.es_admin(request.usuario_rut):
+        return jsonify({"exito": False, "mensaje": "Solo administradores"}), 403
+
+    anio_inicio = _anio_query("inicio", ahora_cl().strftime("%Y"))
+    anio_fin = _anio_query("fin", ahora_cl().strftime("%Y"))
+    bus_id = request.args.get("bus_id", type=int)
+    if anio_inicio is None or anio_fin is None:
+        return jsonify({"exito": False, "mensaje": "Año inválido (usar AAAA)"}), 400
+
+    datos = bd.recaudacion_anual_por_bus(anio_inicio, anio_fin, bus_id)
+
+    bd.registrar_auditoria("REPORTE_ANUAL_BUS", request.usuario_rut,
+                           f"periodo={anio_inicio} a {anio_fin} bus={bus_id}", request.remote_addr)
+
+    return jsonify({
+        "exito": True,
+        "reporte": {
+            "periodo": {"inicio": anio_inicio, "fin": anio_fin},
+            "datos": datos,
+            "generado_en": ahora_cl().isoformat(),
         },
     })

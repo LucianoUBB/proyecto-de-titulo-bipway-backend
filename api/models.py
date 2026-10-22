@@ -10,12 +10,14 @@ class EstadoPago(Enum):
     APROBADO = "aprobado"
     RECHAZADO = "rechazado"
     EXPIRADO = "expirado"
+    CANCELADA = "cancelada"
 
 
 # --- USUARIO (MER 3.0) ---
 
 @dataclass
 class Usuario:
+    user_id: Optional[int] = None
     rut: str = ""
     nombre: str = ""
     email: str = ""
@@ -26,9 +28,13 @@ class Usuario:
     password_hash: str = ""
     tipo_usuario: str = ""
     activo: int = 1
+    verificado: int = 0
+    email_verificacion_token: Optional[str] = None
+    email_verificacion_expira: Optional[str] = None
 
     def to_dict(self):
         return {
+            "user_id": self.user_id,
             "rut": self.rut,
             "nombre": self.nombre,
             "email": self.email,
@@ -38,11 +44,13 @@ class Usuario:
             "sexo": self.sexo,
             "tipo_usuario": self.tipo_usuario,
             "activo": self.activo,
+            "verificado": self.verificado,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Usuario":
         return cls(
+            user_id=data.get("user_id"),
             rut=data.get("rut", ""),
             nombre=data.get("nombre", ""),
             email=data.get("email", ""),
@@ -53,6 +61,9 @@ class Usuario:
             password_hash=data.get("password_hash", ""),
             tipo_usuario=data.get("tipo_usuario", ""),
             activo=data.get("activo", 1),
+            verificado=data.get("verificado", 0),
+            email_verificacion_token=data.get("email_verificacion_token"),
+            email_verificacion_expira=data.get("email_verificacion_expira"),
         )
 
 
@@ -128,6 +139,7 @@ class Recarga:
 
 @dataclass
 class Personal:
+    user_id: Optional[int] = None
     rut: str = ""
     nombre: str = ""
     email: str = ""
@@ -137,9 +149,11 @@ class Personal:
     password_hash: str = ""
     jornada: str = ""
     rol: str = ""
+    activo: int = 1
 
     def to_dict(self):
         return {
+            "user_id": self.user_id,
             "rut": self.rut,
             "nombre": self.nombre,
             "email": self.email,
@@ -148,11 +162,13 @@ class Personal:
             "sexo": self.sexo,
             "jornada": self.jornada,
             "rol": self.rol,
+            "activo": self.activo,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Personal":
         return cls(
+            user_id=data.get("user_id"),
             rut=data.get("rut", ""),
             nombre=data.get("nombre", ""),
             email=data.get("email", ""),
@@ -162,6 +178,7 @@ class Personal:
             password_hash=data.get("password_hash", ""),
             jornada=data.get("jornada", ""),
             rol=data.get("rol", ""),
+            activo=data.get("activo", 1),
         )
 
 

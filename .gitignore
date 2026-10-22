@@ -1,17 +1,27 @@
 # Environment
 .env
+.env.prod
+.env.server
+.env.bak*
 
 # Python
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # Database
 *.db
-data/
+*.db-shm
+*.db-wal
+/data/
 
 # Logs
 logs/
+
+# Reportes de pytest locales
+pytest_*.txt
+reporte_pruebas.html
 
 # IDE
 .vscode/
@@ -26,3 +36,24 @@ Desktop.ini
 .packages
 build/
 pubspec.lock
+
+# Cobertura y pruebas locales (no subir)
+.coverage
+**/.coverage
+pruebas/
+api/pruebas/
+
+# Archivos operativos del servidor (decisión usuario: NO subir)
+COMANDOS_DOCKER_SERVER.txt
+DOCKER_EN_SERVER.sh
+JWT_SECRET_EN_SERVER.sh
+LEEME_JWT_SECRET.txt
+
+# Basura de la raíz (outputs/scripts temporales) - NO subir
+fix_output.txt
+test_output.txt
+test_results.txt
+fix_viaje.py
+run_tests.py
+reporte_pruebas.html
+api/reporte_pruebas.html
