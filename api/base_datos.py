@@ -4,7 +4,7 @@ import time
 from datetime import datetime
 from typing import Optional
 
-from config import DATABASE_PATH, ahora_cl, LIMITE_DEUDA
+from config import DATABASE_PATH, ahora_cl, LIMITE_DEUDA, a_enteros
 from models import (
     EstadoPago, Recarga, Usuario, Billetera, Personal,
     Bus, Ruta, Recorrido, ViajeUsuario, Tarifa, Transaccion,
@@ -844,6 +844,13 @@ class BaseDatos:
         self._conexion.commit()
         return cursor.rowcount > 0
 
+    def actualizar_usuario_nombre(self, rut: str, nombre: str) -> bool:
+        """Actualiza el nombre de un pasajero (tabla usuarios)."""
+        cursor = self._conexion.cursor()
+        cursor.execute("UPDATE usuarios SET nombre = ? WHERE rut = ?", (nombre, rut))
+        self._conexion.commit()
+        return cursor.rowcount > 0
+
     def actualizar_password_personal(self, rut: str, password_hash: str) -> bool:
         cursor = self._conexion.cursor()
         cursor.execute("UPDATE personal SET password_hash = ? WHERE rut = ?", (password_hash, rut))
@@ -1253,11 +1260,11 @@ class BaseDatos:
             # Usar tarifa precalculada si existe (esperada ya como DIFERENCIA),
             # sino fallback a precio plano menos lo cobrado en subida
             if tarifas_precalculadas and viaje["id"] in tarifas_precalculadas:
-                tarifa = tarifas_precalculadas[viaje["id"]]
+                tarifa = a_enteros(tarifas_precalculadas[viaje["id"]])
             else:
                 tarifa_completa = nodos_recorridos * config_precio_tramo
                 ya_cobrado = viaje.get("monto_cobrado_subida") or 0.0
-                tarifa = max(0.0, tarifa_completa - ya_cobrado)
+                tarifa = a_enteros(max(0.0, tarifa_completa - ya_cobrado))
 
             # Cerrar viaje
             self.finalizar_viaje(viaje["id"], tramo_terminal)

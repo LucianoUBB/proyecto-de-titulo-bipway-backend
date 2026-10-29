@@ -6,7 +6,8 @@ from auth import requiere_auth
 from tablet_service import parsear_qr_firmado, firmar_qr, estado_tablet
 from config import (
     PRECIO_TRAMO, TARIFA_MINIMA, UMBRAL_TRAMOS_MINIMOS,
-    PRECIO_NODO_ABIERTO, PRECIO_NODO_CIUDAD, PUNTO_MEDIO_RUTA, es_terminal, ahora_cl
+    PRECIO_NODO_ABIERTO, PRECIO_NODO_CIUDAD, PUNTO_MEDIO_RUTA, es_terminal, ahora_cl,
+    a_enteros
 )
 from limiter_config import limiter
 from models import Transaccion
@@ -20,11 +21,12 @@ _actividad_reciente = {}
 TIMEOUT_TERMINAL_MINUTOS = 8
 
 
-def calcular_tarifa_diferenciada(tramo_subida: int, tramo_bajada: int, ruta_id: int) -> float:
+def calcular_tarifa_diferenciada(tramo_subida: int, tramo_bajada: int, ruta_id: int) -> int:
     """
     Calcula la tarifa contando nodos por tipo y multiplicando por el precio correspondiente.
     ciudad (125m): PRECIO_NODO_CIUDAD | abierto (1km): PRECIO_NODO_ABIERTO
     Cada extremo en nodo suelto suma 1 nodo extra; los terminales (1/180) no expanden el rango.
+    Devuelve PESOS ENTEROS (techo a 3 decimales — regla a_enteros).
     """
     lo = min(tramo_subida, tramo_bajada)
     hi = max(tramo_subida, tramo_bajada)
@@ -35,7 +37,7 @@ def calcular_tarifa_diferenciada(tramo_subida: int, tramo_bajada: int, ruta_id: 
     checkpoints = bd.obtener_checkpoints(ruta_id)
     if not checkpoints:
         nodos = fin - inicio
-        return max(nodos * PRECIO_NODO_ABIERTO, TARIFA_MINIMA)
+        return a_enteros(max(nodos * PRECIO_NODO_ABIERTO, TARIFA_MINIMA))
 
     cp_dict = {cp["id"]: cp for cp in checkpoints}
 
@@ -52,18 +54,18 @@ def calcular_tarifa_diferenciada(tramo_subida: int, tramo_bajada: int, ruta_id: 
             nodos_abierto += 1
 
     total = (nodos_ciudad * PRECIO_NODO_CIUDAD) + (nodos_abierto * PRECIO_NODO_ABIERTO)
-    return max(total, TARIFA_MINIMA)
+    return a_enteros(max(total, TARIFA_MINIMA))
 
 
-def calcular_diferencia_bajada(tarifa_real: float, monto_ya_cobrado: float) -> float:
-    """Cobra en bajada solo la diferencia respecto a lo ya cobrado en subida."""
-    return max(0.0, tarifa_real - (monto_ya_cobrado or 0.0))
+def calcular_diferencia_bajada(tarifa_real: float, monto_ya_cobrado: float) -> int:
+    """Cobra en bajada solo la diferencia respecto a lo ya cobrado en subida (enteros)."""
+    return a_enteros(max(0.0, float(tarifa_real) - float(monto_ya_cobrado or 0.0)))
 
 
-def calcular_tarifa_simulacion(nodos_recorridos: int) -> float:
-    """Tarifa para simulaciones: precio plano por nodo (PRECIO_NODO_ABIERTO).
-    Para pruebas y demos, todos los nodos tienen el mismo precio."""
-    return max(nodos_recorridos * PRECIO_NODO_ABIERTO, TARIFA_MINIMA)
+def calcular_tarifa_simulacion(nodos_recorridos: int) -> int:
+    """Tarifa para simulaciones legacy: precio plano por nodo (enteros).
+    NOTA: el flujo de simulación principal usa calcular_tarifa_diferenciada (unificado)."""
+    return a_enteros(max(nodos_recorridos * PRECIO_NODO_ABIERTO, TARIFA_MINIMA))
 
 
 def calcular_edad(fecha_nacimiento: str) -> int:
@@ -181,7 +183,7 @@ def registrar_subida():
 
     # Cobro de subida: TARIFA_MINIMA siempre (puede dejar saldo negativo = deuda)
     saldo_anterior_subida = bd.obtener_saldo(rut_pasajero)
-    monto_subida = float(TARIFA_MINIMA)
+    monto_subida = a_enteros(TARIFA_MINIMA)
     bd.actualizar_saldo(rut_pasajero, saldo_anterior_subida - monto_subida)
     bd.evaluar_suspension_deuda(rut_pasajero)
 
@@ -311,10 +313,10 @@ def registrar_bajada():
             "tramo_bajada": tramo_bajada,
             "nodos_recorridos": nodos_recorridos,
             "tramos_recorridos": nodos_recorridos,
-            "tarifa": 0.0,
+            "tarifa": 0,
             "tarifa_real": tarifa_real,
             "monto_ya_cobrado": monto_ya,
-            "cobro_extra": 0.0,
+            "cobro_extra": 0,
             "saldo_anterior": saldo_anterior,
             "saldo_nuevo": saldo_anterior,
             "mensaje": "Bajada registrada. Sin cobro extra",
@@ -529,7 +531,13 @@ def historial_viajes():
            ORDER BY v.fecha_hora_inicio DESC LIMIT ?""",
         (request.usuario_rut, limite),
     )
-    viajes_lista = [dict(f) for f in cursor.fetchall()]
+    viajes_lista = []
+    for f in cursor.fetchall():
+        fila = dict(f)
+        if fila.get("tarifa") is not None:
+            # Enteros en JSON (históricos REAL pueden traer .0 / decimales viejos)
+            fila["tarifa"] = int(round(float(fila["tarifa"])))
+        viajes_lista.append(fila)
     return jsonify({"exito": True, "viajes": viajes_lista})
 
 
@@ -832,7 +840,7 @@ def simular_subida():
 
     # Coherente con el flujo real: debitar TARIFA_MINIMA en subida
     saldo_previo = bd.obtener_saldo(rut_pasajero)
-    monto_subida = float(TARIFA_MINIMA)
+    monto_subida = a_enteros(TARIFA_MINIMA)
     bd.actualizar_saldo(rut_pasajero, saldo_previo - monto_subida)
     bd.evaluar_suspension_deuda(rut_pasajero)
 
@@ -919,8 +927,9 @@ def simular_bajada():
     )
     bd._conexion.commit()
 
-    # Tarifa real (simulación) y cobro extra = diferencia vs subida
-    tarifa_real = calcular_tarifa_simulacion(nodos_recorridos)
+    # Tarifa real: UNIFICADA con la fórmula real (expansión de pares + zonas + enteros)
+    # — la simulación replica exactamente el cobro de producción.
+    tarifa_real = calcular_tarifa_diferenciada(tramo_subida, tramo_bajada, viaje.get("id_ruta") or 1)
     monto_ya = viaje.get("monto_cobrado_subida") or 0.0
     tarifa_final = calcular_diferencia_bajada(tarifa_real, monto_ya)
 
@@ -980,4 +989,38 @@ def simular_bajada():
         "saldo_nuevo": saldo_nuevo,
         "tramo_subida": viaje.get("tramo_subida"),
         "tramo_bajada": tramo_bajada,
+    })
+
+
+@viajes.route("/simular/tarifa", methods=["POST"])
+@requiere_auth
+@limiter.limit("60/minute")
+def simular_tarifa_estimada():
+    """Estimación de tarifa con la MISMA fórmula del cobro real
+    (calcular_tarifa_diferenciada: expansión de pares + zonas + enteros).
+    La usa la app pasajero en la pantalla de simulación para que la
+    'Tarifa estimada' calce con el cobro y el historial.
+    """
+    data = request.get_json()
+    if not data or "nodo_subida" not in data or "nodo_bajada" not in data:
+        return jsonify({"exito": False, "mensaje": "Datos requeridos"}), 400
+
+    try:
+        nodo_subida = int(data["nodo_subida"])
+        nodo_bajada = int(data["nodo_bajada"])
+        ruta_id = int(data.get("ruta_id", 1))
+    except (TypeError, ValueError):
+        return jsonify({"exito": False, "mensaje": "nodo_subida y nodo_bajada deben ser enteros"}), 400
+
+    tarifa = calcular_tarifa_diferenciada(nodo_subida, nodo_bajada, ruta_id)
+
+    return jsonify({
+        "exito": True,
+        "mensaje": "Tarifa estimada calculada",
+        "datos": {
+            "tarifa": tarifa,
+            "nodo_subida": nodo_subida,
+            "nodo_bajada": nodo_bajada,
+            "ruta_id": ruta_id,
+        },
     })

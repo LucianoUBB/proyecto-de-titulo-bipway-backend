@@ -481,6 +481,30 @@ def cambiar_password():
     return jsonify({"exito": False, "mensaje": "Error al actualizar password"}), 500
 
 
+@api.route("/usuario/perfil", methods=["PUT"])
+@requiere_auth
+@limiter.limit("10/minute")
+def actualizar_perfil():
+    """Actualiza el nombre del pasajero autenticado (pantalla 'Mis Datos')."""
+    data = request.get_json()
+    if not data or "nombre" not in data:
+        return jsonify({"exito": False, "mensaje": "Datos requeridos"}), 400
+
+    nombre = (data.get("nombre") or "").strip()
+    if not _validar_nombre(nombre):
+        return jsonify({"exito": False, "mensaje": "El nombre debe tener entre 2 y 50 caracteres"}), 400
+
+    if bd.actualizar_usuario_nombre(request.usuario_rut, nombre):
+        bd.registrar_auditoria("ACTUALIZAR_PERFIL", request.usuario_rut,
+                               f"Nombre actualizado a '{nombre}'", request.remote_addr)
+        return jsonify({
+            "exito": True,
+            "mensaje": "Nombre actualizado",
+            "datos": {"nombre": nombre},
+        })
+    return jsonify({"exito": False, "mensaje": "Error al actualizar el nombre"}), 500
+
+
 @api.route("/saldo", methods=["GET"])
 @requiere_auth
 def obtener_saldo():

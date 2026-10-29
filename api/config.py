@@ -67,6 +67,14 @@ def es_terminal(nodo_id: int) -> bool:
     """Nodos 1/180 (y fuera de rango) nunca generan extra de tarifa."""
     return nodo_id <= 1 or nodo_id >= 180
 
+
+def a_enteros(x) -> int:
+    """Redondea a 3 decimales y luego techo → monto cobrado en pesos enteros.
+    Ej: 1.45→2, 1.5→2, 800.0→800, 2036.3636→2037, 2.0001→2."""
+    import math
+    return math.ceil(round(float(x), 3))
+
+
 # Para backward compatibility con código existente
 PRECIO_TRAMO = PRECIO_NODO_CIUDAD  # alias para código que usa PRECIO_TRAMO
 UMBRAL_TRAMOS_MINIMOS = int(os.getenv("UMBRAL_TRAMOS_MINIMOS", "10"))
