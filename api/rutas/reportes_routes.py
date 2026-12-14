@@ -1,22 +1,22 @@
 from flask import Blueprint, request, jsonify, send_file
-from datetime import datetime, timedelta
+from datetime import datetime
 from io import BytesIO
 import re
 
-from base_datos import bd
+from datos.base_datos import bd
 from auth import requiere_auth
 from config import ahora_cl
 
 reportes = Blueprint("reportes", __name__)
 
 # Validación de querystring: falla temprana (defensa en profundidad). Los valores
-# igual van como parámetros `?` a SQLite, pero un formato estricto evita basura.
+# igual van como parámetros `%s` a PostgreSQL, pero un formato estricto evita basura.
 _RE_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _RE_ANIO = re.compile(r"^\d{4}$")
 
 
+# Valor del querystring: defecto si no viene; None si el formato o la fecha no son válidos.
 def _fecha_query(param: str, defecto: str) -> str | None:
-    """Valor del querystring: defecto si no viene; None si el formato o la fecha no son válidos."""
     valor = request.args.get(param)
     if valor is None:
         return defecto
@@ -29,8 +29,8 @@ def _fecha_query(param: str, defecto: str) -> str | None:
     return valor
 
 
+# Igual que _fecha_query pero exige AAAA.
 def _anio_query(param: str, defecto: str) -> str | None:
-    """Igual que _fecha_query pero exige AAAA."""
     valor = request.args.get(param)
     if valor is None:
         return defecto
@@ -49,8 +49,8 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
            FROM viajes v
            LEFT JOIN tarifa t ON t.id_viaje = v.id
            WHERE v.estado = 'completado'
-             AND v.fecha_hora_inicio >= ?
-             AND v.fecha_hora_inicio <= ?""",
+             AND v.fecha_hora_inicio >= %s
+             AND v.fecha_hora_inicio <= %s""",
         (fecha_inicio, fecha_fin + "T23:59:59"),
     )
     totales = dict(cursor.fetchone())
@@ -64,8 +64,8 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
            FROM viajes v
            LEFT JOIN tarifa t ON t.id_viaje = v.id
            WHERE v.estado = 'completado'
-             AND v.fecha_hora_inicio >= ?
-             AND v.fecha_hora_inicio <= ?
+             AND v.fecha_hora_inicio >= %s
+             AND v.fecha_hora_inicio <= %s
            GROUP BY DATE(v.fecha_hora_inicio)
            ORDER BY dia""",
         (fecha_inicio, fecha_fin + "T23:59:59"),
@@ -82,9 +82,9 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
            LEFT JOIN tarifa t ON t.id_viaje = v.id
            LEFT JOIN rutas r ON r.id = v.id_ruta
            WHERE v.estado = 'completado'
-             AND v.fecha_hora_inicio >= ?
-             AND v.fecha_hora_inicio <= ?
-           GROUP BY v.id_ruta
+             AND v.fecha_hora_inicio >= %s
+             AND v.fecha_hora_inicio <= %s
+           GROUP BY v.id_ruta, r.nombre
            ORDER BY viajes DESC""",
         (fecha_inicio, fecha_fin + "T23:59:59"),
     )
@@ -96,8 +96,8 @@ def _obtener_datos_reporte(fecha_inicio: str, fecha_fin: str) -> dict:
                   COALESCE(SUM(monto), 0) as monto_recargas
            FROM recarga
            WHERE estado = 'aprobado'
-             AND timestamp >= ?
-             AND timestamp <= ?""",
+             AND timestamp >= %s
+             AND timestamp <= %s""",
         (fecha_inicio, fecha_fin + "T23:59:59"),
     )
     recargas = dict(cursor.fetchone())
@@ -319,10 +319,10 @@ def reporte_zonas():
 # REPORTES DE RECAUDACION POR BUS
 # =====================================================
 
+# Recaudación diaria desglosada por bus. Filtro opcional: bus_id.
 @reportes.route("/reportes/diario/bus", methods=["GET"])
 @requiere_auth
 def reporte_diario_por_bus():
-    """Recaudación diaria desglosada por bus. Filtro opcional: bus_id."""
     if not bd.es_admin(request.usuario_rut):
         return jsonify({"exito": False, "mensaje": "Solo administradores"}), 403
 
@@ -347,10 +347,10 @@ def reporte_diario_por_bus():
     })
 
 
+# Recaudación mensual desglosada por bus para un año.
 @reportes.route("/reportes/mensual/bus", methods=["GET"])
 @requiere_auth
 def reporte_mensual_por_bus():
-    """Recaudación mensual desglosada por bus para un año."""
     if not bd.es_admin(request.usuario_rut):
         return jsonify({"exito": False, "mensaje": "Solo administradores"}), 403
 
@@ -374,10 +374,10 @@ def reporte_mensual_por_bus():
     })
 
 
+# Recaudación anual desglosada por bus en un rango de años.
 @reportes.route("/reportes/anual/bus", methods=["GET"])
 @requiere_auth
 def reporte_anual_por_bus():
-    """Recaudación anual desglosada por bus en un rango de años."""
     if not bd.es_admin(request.usuario_rut):
         return jsonify({"exito": False, "mensaje": "Solo administradores"}), 403
 

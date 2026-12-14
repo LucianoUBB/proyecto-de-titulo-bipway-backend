@@ -1,12 +1,7 @@
-"""
-Debug tools para diagnosticar el login.
-Registra un before_request hook global, endpoints de prueba, y una pagina HTML.
-
-Uso: desde app.py -> registrar_debug(app, log_dir)
-"""
+# Debug tools para diagnosticar el login.
+# Registra un before_request hook global, endpoints de prueba, y una pagina HTML.
 import json
 import logging
-import time
 from datetime import datetime, timezone
 from flask import request, jsonify, send_from_directory
 from pathlib import Path
@@ -48,7 +43,7 @@ def registrar_debug(app, log_dir: Path):
     # ─── B) GET /api/debug/ping ───
     @app.route("/api/debug/ping", methods=["GET"])
     def _debug_ping():
-        from base_datos import bd
+        from datos.base_datos import bd
         db_ok = False
         db_error = None
         try:
@@ -74,9 +69,9 @@ def registrar_debug(app, log_dir: Path):
     # ─── C) POST /api/debug/login-test ───
     @app.route("/api/debug/login-test", methods=["POST"])
     def _debug_login_test():
-        from base_datos import bd
+        from datos.base_datos import bd
         from auth import generar_token
-        from routes import _validar_rut, _check_password
+        from rutas.routes import _validar_rut, _check_password
 
         steps = []
         data = request.get_json(silent=True)
@@ -112,7 +107,6 @@ def registrar_debug(app, log_dir: Path):
             return jsonify({"ok": False, "step": "obtener_personal", "error": str(e), "steps": steps}), 500
 
         if not personal:
-            # Debug: cuantos registros hay en personal?
             try:
                 cursor = bd._conexion.cursor()
                 cursor.execute("SELECT COUNT(*) as total FROM personal")
@@ -163,7 +157,7 @@ def registrar_debug(app, log_dir: Path):
     # ─── D) Pagina HTML de debug ───
     @app.route("/debug", methods=["GET"])
     def _debug_page():
-        static_dir = Path(__file__).parent.parent / "static"
+        static_dir = Path(__file__).parent.parent.parent / "static"
         return send_from_directory(str(static_dir), "debug_login.html")
 
     debug_logger.info("[DEBUG] Herramientas de debug registradas: /api/debug/ping, /api/debug/login-test, /debug")

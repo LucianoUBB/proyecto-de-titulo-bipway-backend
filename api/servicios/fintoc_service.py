@@ -18,7 +18,7 @@ from config import (
     ahora_cl,
 )
 from models import EstadoPago, Recarga
-from base_datos import bd
+from datos.base_datos import bd
 
 logger = logging.getLogger("bipway.fintoc")
 
@@ -149,13 +149,8 @@ class FintocService:
         except requests.RequestException:
             return None
 
+    # Deriva el evento equivalente desde una Checkout Session de Fintoc.
     def _evento_desde_session(self, session: dict, payment_id: str):
-        """Deriva el evento equivalente desde una Checkout Session de Fintoc.
-
-        La clave en nuestra BD es el id de la session (cs_...), por eso el data
-        del evento se re-clava con payment_id aunque el payment_intent anidado
-        tenga su propio id (pi_...).
-        """
         estado = session.get("status")
         pi = (session.get("payment_resource") or {}).get("payment_intent") or {}
 
@@ -177,8 +172,8 @@ class FintocService:
 
         return None, None
 
+    # Consulta la session en Fintoc y procesa el evento final (si lo hay).
     def sincronizar_pago(self, payment_id: str) -> None:
-        """Consulta la session en Fintoc y procesa el evento final (si lo hay)."""
         session = self.verificar_pago(payment_id)
         if not session:
             return
@@ -186,12 +181,9 @@ class FintocService:
         if evento:
             self.procesar_webhook({"type": evento, "data": data}, "")
 
+    # Verifica el header Fintoc-Signature: t=<unix>,v1=<hex>.
+    # HMAC-SHA256 sobre b"{t}.{raw_body}" con FINTOC_WEBHOOK_SECRET.
     def verificar_firma(self, raw_body: bytes, header: str) -> bool:
-        """Verifica el header Fintoc-Signature: t=<unix>,v1=<hex>.
-
-        HMAC-SHA256 sobre b"{t}.{raw_body}" con FINTOC_WEBHOOK_SECRET
-        (algoritmo oficial: docs.fintoc.com → Validate webhook signatures).
-        """
         if not FINTOC_WEBHOOK_SECRET:
             logger.warning("[WEBHOOK] FINTOC_WEBHOOK_SECRET no configurado — rechazando")
             return False
@@ -340,6 +332,11 @@ class FintocService:
             try:
                 self.reintentar_recargas_pendientes()
             except Exception as e:
+                # Rollback para no dejar la conexión compartida abortada
+                try:
+                    bd._conexion.rollback()
+                except Exception:
+                    pass
                 logger.error(f"[STAND-IN] Error en retry: {e}")
 
     def reintentar_recargas_pendientes(self) -> dict:
@@ -348,8 +345,8 @@ class FintocService:
             """SELECT r.*, b.rut_usuario FROM recarga r
                JOIN billetera b ON r.id_billetera = b.id
                WHERE r.estado = 'pendiente'
-               AND r.fintoc_payment_id LIKE 'PENDING_%'
-               AND r.timestamp > datetime('now', '-24 hours')""",
+               AND r.fintoc_payment_id LIKE 'PENDING_%%'
+               AND NULLIF(r.timestamp, '')::timestamptz > NOW() - INTERVAL '24 hours'""",
         )
         pendientes = cursor.fetchall()
 
@@ -376,7 +373,7 @@ class FintocService:
                     nuevo_payment_id = datos.get("id", "")
 
                     cursor.execute(
-                        "UPDATE recarga SET fintoc_payment_id = ?, link_pago = ?, estado = 'procesando' WHERE id = ?",
+                        "UPDATE recarga SET fintoc_payment_id = %s, link_pago = %s, estado = 'procesando' WHERE id = %s",
                         (nuevo_payment_id, datos.get("redirect_url", ""), recarga["id"]),
                     )
                     bd._conexion.commit()
@@ -409,7 +406,7 @@ class FintocService:
             cursor.execute(
                 """SELECT r.*, b.rut_usuario FROM recarga r
                    JOIN billetera b ON r.id_billetera = b.id
-                   WHERE b.rut_usuario = ? AND r.estado IN ('pendiente', 'procesando')
+                   WHERE b.rut_usuario = %s AND r.estado IN ('pendiente', 'procesando')
                    ORDER BY r.timestamp DESC""",
                 (usuario_rut,),
             )
@@ -425,9 +422,9 @@ class FintocService:
     def cancelar_recarga_pendiente(self, recarga_id: int, usuario_rut: str) -> bool:
         cursor = bd._conexion.cursor()
         cursor.execute(
-            """UPDATE recarga SET estado = ? WHERE id = ?
+            """UPDATE recarga SET estado = %s WHERE id = %s
                AND estado IN ('pendiente', 'procesando')
-               AND id_billetera IN (SELECT id FROM billetera WHERE rut_usuario = ?)""",
+               AND id_billetera IN (SELECT id FROM billetera WHERE rut_usuario = %s)""",
             (EstadoPago.CANCELADA.value, recarga_id, usuario_rut),
         )
         bd._conexion.commit()

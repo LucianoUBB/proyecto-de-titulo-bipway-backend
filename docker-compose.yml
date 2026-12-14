@@ -1,4 +1,21 @@
 services:
+  db:
+    image: docker.io/library/postgres:16
+    container_name: bipway-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?falta POSTGRES_PASSWORD en el .env}
+      POSTGRES_DB: bipway
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bipway"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   bipway-api:
     build: .
     container_name: bipway-backend
@@ -7,10 +24,15 @@ services:
     volumes:
       - ./data:/app/data:Z
       - ./logs:/app/logs:Z
+      # nodos de la ruta (nodos_data_chillan_yungay.dart) — lo necesita
+      # cargar_produccion.py al sembrar; va por volumen porque .dockerignore
+      # no lo copia a la imagen.
+      - ./prototipo_dart:/app/prototipo_dart:Z
     env_file:
       - .env
-    environment:
-      - DATABASE_PATH=data/bipway.db
+    depends_on:
+      db:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
@@ -18,3 +40,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  pgdata:

@@ -1,7 +1,5 @@
-"""
-Servicio de envio de emails - BipWay
-Usa smtplib + email.mime (stdlib, sin dependencias extras).
-"""
+# Servicio de envio de emails - BipWay
+# Usa smtplib + email.mime (stdlib, sin dependencias extras).
 import os
 import smtplib
 from email.mime.text import MIMEText
@@ -103,3 +101,30 @@ def enviar_reactivacion_email(email: str, nombre: str, token: str) -> bool:
     """
 
     return _enviar_email(email, "BipWay - Reactiva tu cuenta", html)
+
+
+def enviar_recuperacion_password_email(email: str, nombre: str, token: str) -> bool:
+    # Sin web: el codigo se ingresa directamente en la aplicacion.
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <div style="text-align: center; margin-bottom: 20px;">
+            <h1 style="color: #1565C0;">🚌 BipWay</h1>
+        </div>
+        <div style="background: #f5f5f5; border-radius: 12px; padding: 30px;">
+            <h2 style="color: #333;">Recupera tu contraseña</h2>
+            <p>Hola <strong>{nombre}</strong>,</p>
+            <p>Solicitaste restablecer tu contraseña en BipWay. Ingresa el siguiente código en la aplicación:</p>
+            <div style="text-align: center; margin: 30px 0;">
+                <span style="background: #1565C0; color: white; padding: 14px 32px; border-radius: 8px; font-weight: bold; font-size: 28px; letter-spacing: 4px;">{token}</span>
+            </div>
+            <p style="color: #666; font-size: 14px;">Luego podrás definir una contraseña nueva. El código vence en60 minutos.</p>
+            <p style="color: #999; font-size: 12px; margin-top: 30px;">Si no solicitaste este cambio, puedes ignorar este mensaje; tu contraseña no cambiará.</p>
+        </div>
+    </body>
+    </html>
+    """
+
+    return _enviar_email(email, "BipWay - Código para recuperar tu contraseña", html)

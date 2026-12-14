@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""
-Cargador de Datos de Produccion - BipWay
-Crea el admin inicial, carga la ruta real, buses y choferes.
-
-Uso: python cargar_produccion.py
-"""
+# Cargador de Datos de Produccion - BipWay
+# Crea el admin inicial, carga la ruta real, buses y choferes.
 
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
-from base_datos import bd
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from datos.base_datos import bd
 from models import Usuario, Personal
-from simular_viajes import extraer_checkpoints_dart
+from servicios.simular_viajes import extraer_checkpoints_dart
 
 import bcrypt
 
@@ -45,9 +41,9 @@ def cargar():
         cursor.execute("SELECT MAX(user_id) as max_id FROM personal")
         max_p = cursor.fetchone()["max_id"] or 0
         nuevo_id = max(max_u, max_p) + 1
-        cursor.execute("UPDATE personal SET user_id = ? WHERE rut = ?", (nuevo_id, admin.rut))
+        cursor.execute("UPDATE personal SET user_id = %s WHERE rut = %s", (nuevo_id, admin.rut))
         bd._conexion.commit()
-        print(f"   + Admin creado: {admin.nombre} ({admin.rut}) / admin123")
+        print(f"   + Admin creado: {admin.nombre} ({admin.rut}) — password: (no se muestra; ROTAR tras el seed)")
         print("   ! IMPORTANTE: Cambia la contrasena del admin despues del primer login")
     else:
         print(f"   - Admin ya existe: {admin.rut}")
@@ -56,7 +52,7 @@ def cargar():
 
     # 2. Cargar ruta
     print("2. Cargando ruta Chillan - Yungay...")
-    dart_file = Path(__file__).parent.parent / "prototipo_dart" / "lib" / "nodos_data_chillan_yungay.dart"
+    dart_file = Path(__file__).parent.parent.parent / "prototipo_dart" / "lib" / "nodos_data_chillan_yungay.dart"
 
     ruta_id = None
     if dart_file.exists():
@@ -118,9 +114,9 @@ def cargar():
             cursor.execute("SELECT MAX(user_id) as max_id FROM personal")
             max_p = cursor.fetchone()["max_id"] or 0
             nuevo_id = max(max_u, max_p) + 1
-            cursor.execute("UPDATE personal SET user_id = ? WHERE rut = ?", (nuevo_id, rut))
+            cursor.execute("UPDATE personal SET user_id = %s WHERE rut = %s", (nuevo_id, rut))
             bd._conexion.commit()
-            print(f"   + {nombre} ({rut}) / test123")
+            print(f"   + {nombre} ({rut}) — password: (no se muestra; ROTAR tras el seed)")
         else:
             print(f"   - {rut} ya existe")
 
@@ -153,7 +149,7 @@ def cargar():
         )
         if bd.crear_usuario(pasajero):
             bd.crear_billetera(rut, 0.0)
-            print(f"   + {nombre} ({rut}) / test123")
+            print(f"   + {nombre} ({rut}) — password: (no se muestra; ROTAR tras el seed)")
         else:
             print(f"   - {rut} ya existe")
 
@@ -164,16 +160,11 @@ def cargar():
     print("     RESUMEN")
     print("=" * 65)
     print()
-    print("  Admin:  00.000.000-0 / admin123 (tabla personal, rol=admin)")
+    print("  Admin:      00.000.000-0 (rol admin)  — password NO impresa")
+    print("  Choferes:   99.999.999-9 (Pedro), 88.888.888-8 (Maria)  — passwords NO impresas")
+    print("  Pasajeros:  11.111.111-1 (Juan Perez), 22.222.222-2 (Ana Garcia), 33.333.333-3 (Carlos Soto)")
     print()
-    print("  Choferes (tabla personal):")
-    print("    99.999.999-9 / test123 (Pedro)")
-    print("    88.888.888-8 / test123 (Maria)")
-    print()
-    print("  Pasajeros:")
-    print("    11.111.111-1 / test123 (Juan Perez)")
-    print("    22.222.222-2 / test123 (Ana Garcia)")
-    print("    33.333.333-3 / test123 (Carlos Soto)")
+    print("  ! SEGURIDAD: las passwords sembradas son temporales — ROTA TODAS tras el seed")
     print()
     print(f"  Buses:  {', '.join(p for _, p, _ in buses)}")
     print()

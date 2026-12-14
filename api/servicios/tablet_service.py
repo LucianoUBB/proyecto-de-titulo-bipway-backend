@@ -1,24 +1,17 @@
-import json
 import hmac
 import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 from flask import Blueprint, request, jsonify
-from base_datos import bd
+from datos.base_datos import bd
 from auth import requiere_auth
 from config import QR_HMAC_SECRET, QR_EXPIRATION_SECONDS, PUNTO_MEDIO_RUTA, KM_TOTALES_RUTA
 
 tablet = Blueprint("tablet", __name__)
 
 TIMEOUT_TERMINAL_MINUTOS = 8
-# Con 180 nodos nuevos:
-TRAMO_INICIO_IDA = 1
-TRAMO_FIN_IDA = PUNTO_MEDIO_RUTA  # nodo 90
-TRAMO_INICIO_VUELTA = PUNTO_MEDIO_RUTA + 1  # nodo 91
-TRAMO_FIN_VUELTA = 180
+# Zonas de origen y terminal en la ruta de 180 nodos
 TRAMO_TERMINAL_INICIO = 175
-TRAMO_TERMINAL_FIN = 180
-TRAMO_ORIGEN_INICIO = 1
 TRAMO_ORIGEN_FIN = 5
 
 
@@ -153,8 +146,8 @@ def parsear_qr_comprimido(token: str) -> dict:
         return {"exito": False, "mensaje": "QR inválido"}
 
 
+# Genera firma HMAC-SHA256 para datos del QR.
 def firmar_qr(data: str) -> str:
-    """Genera firma HMAC-SHA256 para datos del QR."""
     return hmac.new(
         QR_HMAC_SECRET.encode(),
         data.encode(),
@@ -162,14 +155,14 @@ def firmar_qr(data: str) -> str:
     ).hexdigest()
 
 
+# Verifica que la firma del QR sea válida.
 def verificar_firma(data: str, firma: str) -> bool:
-    """Verifica que la firma del QR sea válida."""
     firma_calculada = firmar_qr(data)
     return hmac.compare_digest(firma_calculada, firma)
 
 
+# Genera QR con firma HMAC-SHA256 y timestamp UTC ISO 8601.
 def generar_qr_firmado(bus_id: int, ruta_id: int, direccion: str, timestamp=None) -> str:
-    """Genera QR con firma HMAC-SHA256 y timestamp UTC ISO 8601."""
     dir_char = "I" if direccion == "IDA" else "V"
     if timestamp is None:
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -178,8 +171,8 @@ def generar_qr_firmado(bus_id: int, ruta_id: int, direccion: str, timestamp=None
     return f"{datos}|{firma}"
 
 
+# Parsea timestamp QR: soporta ISO 8601 UTC y unix legacy.
 def _parsear_timestamp_qr(ts_str: str):
-    """Parsea timestamp QR: soporta ISO 8601 UTC y unix legacy."""
     ts_str = ts_str.replace("T", "", 1) if ts_str.startswith("T") else ts_str
     # Intentar ISO 8601: 2026-09-15T14:30:00Z
     if "T" in ts_str or "-" in ts_str:
@@ -192,14 +185,15 @@ def _parsear_timestamp_qr(ts_str: str):
     return float(ts_str)
 
 
+# Retorna True si el QR NO está expirado (es válido).
+# abs() evita que timestamps futuros vivan para siempre (auditoría C2).
 def _verificar_expiracion_qr(timestamp_val: float) -> bool:
-    """Retorna True si el QR NO está expirado (es válido)."""
     ahora = datetime.now(timezone.utc).timestamp()
-    return (ahora - timestamp_val) <= QR_EXPIRATION_SECONDS
+    return abs(ahora - timestamp_val) <= QR_EXPIRATION_SECONDS
 
 
+# Parsea QR firmado y verifica HMAC-SHA256.
 def parsear_qr_firmado(token: str) -> dict:
-    """Parsea QR firmado y verifica HMAC-SHA256."""
     partes = token.split("|")
 
     # Formato nuevo: B{bus}|{ruta}|{dir}|T{ts}|{firma} (5 partes)
@@ -232,13 +226,8 @@ def parsear_qr_firmado(token: str) -> dict:
         except (ValueError, IndexError):
             return {"exito": False, "mensaje": "QR firmado malformado"}
 
-    # Formato legacy sin firma: B{bus}|{ruta}|{dir}|T{ts} (4 partes)
-    resultado = parsear_qr_comprimido(token)
-    if resultado["exito"]:
-        resultado["firmado"] = False
-        if not _verificar_expiracion_qr(resultado["timestamp"]):
-            return {"exito": False, "mensaje": "QR expirado"}
-    return resultado
+    # Legacy sin firma (4 partes): rechazado — auditoría C1
+    return {"exito": False, "mensaje": "QR legacy sin firma no permitido"}
 
 
 @tablet.route("/tablet/buses", methods=["GET"])
@@ -251,10 +240,10 @@ def listar_buses():
     return jsonify({"exito": True, "buses": buses})
 
 
+# Retorna lista de IDs de usuarios suspendidos por deuda excedida.
 @tablet.route("/tablet/usuarios-baneados", methods=["GET"])
 @requiere_auth
 def obtener_usuarios_baneados():
-    """Retorna lista de IDs de usuarios suspendidos por deuda excedida."""
     baneados = bd.obtener_usuarios_baneados()
     return jsonify({
         "exito": True,
@@ -263,10 +252,10 @@ def obtener_usuarios_baneados():
     })
 
 
+# Retorna tarifas, ruta y checkpoints para calculo local en la tablet.
 @tablet.route("/tablet/datos-jornada", methods=["GET"])
 @requiere_auth
 def datos_jornada():
-    """Retorna tarifas, ruta y checkpoints para calculo local en la tablet."""
     from config import (
         PRECIO_TRAMO, TARIFA_MINIMA, UMBRAL_TRAMOS_MINIMOS,
         PRECIO_NODO_ABIERTO, PRECIO_NODO_CIUDAD, TARIFA_TOTAL_RUTA,
@@ -321,10 +310,10 @@ def datos_jornada():
     })
 
 
+# Retorna la versión y metadata de una ruta para verificar actualizaciones.
 @tablet.route("/tablet/ruta-version/<int:ruta_id>", methods=["GET"])
 @requiere_auth
 def verificar_version_ruta(ruta_id):
-    """Retorna la versión y metadata de una ruta para verificar actualizaciones."""
     ruta = bd.obtener_ruta(ruta_id) if hasattr(bd, 'obtener_ruta') else None
     
     if not ruta:

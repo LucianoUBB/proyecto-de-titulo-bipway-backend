@@ -11,11 +11,18 @@ from flask_swagger_ui import get_swaggerui_blueprint
 
 from config import CORS_ORIGINS
 
-from limiter_config import limiter
-from routes import api
-from viajes_routes import viajes
-from tablet_service import tablet
-from reportes_routes import reportes
+from servicios.limiter_config import limiter
+from rutas.routes import api
+from rutas.viajes_routes import viajes
+from servicios.tablet_service import tablet
+from rutas.reportes_routes import reportes
+
+# Endpoints por dominio (se registran al importar, sobre el mismo blueprint api)
+import rutas.auth_rutas
+import rutas.usuarios_rutas
+import rutas.recargas_rutas
+import rutas.admin_personal_rutas
+import rutas.admin_buses_rutas
 
 SWAGGER_URL = "/docs"
 API_URL = "/static/swagger.json"
@@ -23,9 +30,9 @@ API_URL = "/static/swagger.json"
 logger = logging.getLogger("bipway.autocierre")
 
 
+# Background thread que ejecuta auto-cierre de viajes cada hora.
 def _auto_cierre_periodico():
-    """Background thread que ejecuta auto-cierre de viajes cada hora."""
-    from base_datos import bd
+    from datos.base_datos import bd
     while True:
         time.sleep(3600)  # Cada hora
         try:
@@ -37,6 +44,11 @@ def _auto_cierre_periodico():
                     detalle=f"{resultado['cerrados']} viajes cerrados automaticamente"
                 )
         except Exception as e:
+            # Rollback para no dejar la conexión compartida abortada
+            try:
+                bd._conexion.rollback()
+            except Exception:
+                pass
             logger.error(f"[AUTO-CIERRE] Error: {e}")
 
 
@@ -54,6 +66,14 @@ def crear_app():
         return jsonify({"status": "ok"}), 200
 
     if not os.environ.get("BIPWAY_TESTING"):
+        # Seguridad (auditoría A5): nunca arrancar en producción con el
+        # JWT_SECRET_KEY por defecto (fail-closed — forge total de tokens).
+        from config import JWT_SECRET_KEY
+        if JWT_SECRET_KEY == "change-me-in-production":
+            raise RuntimeError(
+                "JWT_SECRET_KEY sigue en su valor por defecto. "
+                "Define la variable de entorno JWT_SECRET_KEY antes de arrancar en producción."
+            )
         limiter.init_app(app)
 
     log_dir = Path(__file__).parent.parent / "logs"
@@ -68,7 +88,6 @@ def crear_app():
         ],
     )
 
-    # Logger dedicado para debug
     debug_handler = logging.FileHandler(log_dir / "debug.log", encoding="utf-8")
     debug_handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(message)s"))
     debug_logger = logging.getLogger("bipway.debug")
@@ -108,13 +127,16 @@ def crear_app():
         thread.start()
         logger.info("[AUTO-CIERRE] Background thread iniciado (cada 1 hora)")
 
-        from fintoc_service import fintoc_service
+        from servicios.fintoc_service import fintoc_service
         fintoc_service.iniciar_retry_background()
         logger.info("[STAND-IN] Fintoc retry background iniciado (cada 5 min)")
 
-    # Herramientas de debug (solo desarrollo)
-    from debug_login import registrar_debug
-    registrar_debug(app, log_dir)
+    # Herramientas de debug — SOLO desarrollo/testing (auditoría C3):
+    # fuera de estas flags no se registra nada (sin logs de bodies con
+    # passwords, sin /debug/login-test que enumera personal, sin /debug/ping).
+    if os.environ.get("BIPWAY_TESTING") or os.environ.get("SWAGGER_ENABLED", "false").lower() == "true":
+        from servicios.debug_login import registrar_debug
+        registrar_debug(app, log_dir)
 
     return app
 
@@ -412,72 +434,6 @@ def _generar_swagger_json(path: Path):
                     "tags": ["Webhook"],
                     "summary": "Webhook de Fintoc (público)",
                     "responses": {"200": {"description": "Procesado"}},
-                },
-            },
-            "/api/sync/subir": {
-                "post": {
-                    "tags": ["Sync"],
-                    "summary": "Sincronizar subidas offline",
-                    "description": "Envia transacciones de subida pendientes cuando se recupera la conexion",
-                    "security": [{"bearerAuth": []}],
-                    "requestBody": {
-                        "required": True,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["transacciones"],
-                                    "properties": {
-                                        "transacciones": {
-                                            "type": "array",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "tipo": {"type": "string"},
-                                                    "datos": {"type": "object"},
-                                                    "timestamp_dispositivo": {"type": "string"},
-                                                },
-                                            },
-                                        },
-                                    },
-                                }
-                            }
-                        },
-                    },
-                    "responses": {"200": {"description": "Resultado de sincronizacion"}},
-                },
-            },
-            "/api/sync/bajar": {
-                "post": {
-                    "tags": ["Sync"],
-                    "summary": "Sincronizar bajas offline",
-                    "description": "Envia transacciones de bajada pendientes cuando se recupera la conexion",
-                    "security": [{"bearerAuth": []}],
-                    "requestBody": {
-                        "required": True,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["transacciones"],
-                                    "properties": {
-                                        "transacciones": {
-                                            "type": "array",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "tipo": {"type": "string"},
-                                                    "datos": {"type": "object"},
-                                                    "timestamp_dispositivo": {"type": "string"},
-                                                },
-                                            },
-                                        },
-                                    },
-                                }
-                            }
-                        },
-                    },
-                    "responses": {"200": {"description": "Resultado de sincronizacion"}},
                 },
             },
         },

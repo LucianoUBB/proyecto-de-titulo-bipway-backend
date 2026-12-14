@@ -47,7 +47,7 @@ def requiere_auth(f):
 
         # Sesión multi-device: el token debe traer session_id y coincidir con la BD.
         # Import tardío para evitar ciclos con base_datos.
-        from base_datos import bd
+        from datos.base_datos import bd
         token_session = datos.get("session_id")
         if not token_session:
             # Token antiguo (sin session_id) o inválido → forzar re-login

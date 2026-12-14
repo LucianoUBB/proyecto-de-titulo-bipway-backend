@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
-"""
-Simulador de Viajes - BipWay
-Carga los checkpoints de la ruta Chillán-Yungay,
-crea usuarios de prueba (pasajeros y un chofer),
-y simula viajes completos con tarifa dinámica.
-
-Uso: python simular_viajes.py
-"""
+# Simulador de Viajes - BipWay
+# Carga los checkpoints de la ruta Chillán-Yungay, crea usuarios de prueba y simula viajes.
 
 import re
 import random
@@ -14,14 +8,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
-from base_datos import bd
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from datos.base_datos import bd
 from models import Usuario, Personal
 from config import TARIFA_MINIMA
 
 
+# Extrae checkpoints del archivo Dart incluyendo el campo tipo.
 def extraer_checkpoints_dart(ruta_archivo: str) -> list:
-    """Extrae checkpoints del archivo Dart incluyendo el campo tipo."""
     texto = Path(ruta_archivo).read_text(encoding="utf-8")
     checkpoints = []
     patron = re.compile(
@@ -44,8 +38,8 @@ def extraer_checkpoints_dart(ruta_archivo: str) -> list:
     return checkpoints
 
 
+# Escribe en stdout y en un archivo simultáneamente.
 class Tee:
-    """Escribe en stdout y en un archivo simultáneamente."""
     def __init__(self, archivo):
         self.terminal = sys.stdout
         self.archivo = archivo
@@ -59,11 +53,14 @@ class Tee:
         self.archivo.flush()
 
 
-def calcular_edad(fecha_nacimiento: str) -> int:
+def calcular_edad(fecha_nacimiento) -> int:
     if not fecha_nacimiento:
         return 0
     try:
-        nacimiento = datetime.fromisoformat(fecha_nacimiento)
+        if isinstance(fecha_nacimiento, str):
+            nacimiento = datetime.fromisoformat(fecha_nacimiento)
+        else:  # objeto date devuelto por PostgreSQL
+            nacimiento = datetime(fecha_nacimiento.year, fecha_nacimiento.month, fecha_nacimiento.day)
         hoy = datetime.now()
         edad = hoy.year - nacimiento.year
         if (hoy.month, hoy.day) < (nacimiento.month, nacimiento.day):
@@ -73,16 +70,19 @@ def calcular_edad(fecha_nacimiento: str) -> int:
         return 0
 
 
+# Calcula tarifa con precio plano por nodo (simulación CLI) — enteros.
 def calcular_tarifa(tramos: int) -> int:
-    """Calcula tarifa con precio plano por nodo (simulación CLI) — enteros."""
     from config import PRECIO_NODO_ABIERTO, a_enteros
     calculada = tramos * PRECIO_NODO_ABIERTO
     return a_enteros(max(calculada, TARIFA_MINIMA))
 
 
+# Calcula la tarifa contando nodos por tipo — misma regla que producción (enteros).
 def calcular_tarifa_diferenciada(checkpoints: list, nodo_subida: int, nodo_bajada: int) -> int:
-    """Calcula la tarifa contando nodos por tipo — misma regla que producción (enteros)."""
-    from config import PRECIO_NODO_ABIERTO, PRECIO_NODO_CIUDAD, es_terminal, a_enteros
+    from config import (
+        es_terminal, a_enteros, TARIFA_MINIMA, TARIFA_KM_INICIAL,
+        TARIFA_KM_POSTERIOR, ESCALA,
+    )
 
     cp_dict = {cp["id"]: cp for cp in checkpoints}
 
@@ -103,12 +103,14 @@ def calcular_tarifa_diferenciada(checkpoints: list, nodo_subida: int, nodo_bajad
         else:
             nodos_abierto += 1
 
-    total = (nodos_ciudad * PRECIO_NODO_CIUDAD) + (nodos_abierto * PRECIO_NODO_ABIERTO)
-    return a_enteros(max(total, TARIFA_MINIMA))
+    d_km = (nodos_ciudad * 0.125 + nodos_abierto * 1.0) * ESCALA
+    if d_km <= TARIFA_KM_INICIAL:
+        return a_enteros(TARIFA_MINIMA)
+    return a_enteros(TARIFA_MINIMA + (d_km - TARIFA_KM_INICIAL) * TARIFA_KM_POSTERIOR)
 
 
 def simular():
-    dart_file = Path(__file__).parent.parent / "prototipo_dart" / "lib" / "nodos_data_chillan_yungay.dart"
+    dart_file = Path(__file__).parent.parent.parent / "prototipo_dart" / "lib" / "nodos_data_chillan_yungay.dart"
     if not dart_file.exists():
         print(f"ERROR: No se encontró {dart_file}")
         return
@@ -386,7 +388,7 @@ def simular():
 
 
 if __name__ == "__main__":
-    pruebas_dir = Path(__file__).parent / "pruebas"
+    pruebas_dir = Path(__file__).parent.parent / "pruebas"
     pruebas_dir.mkdir(exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file = pruebas_dir / f"simulacion_{timestamp}.txt"

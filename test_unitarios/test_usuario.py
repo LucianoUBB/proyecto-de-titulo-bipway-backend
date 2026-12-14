@@ -1,21 +1,21 @@
-"""Tests de Usuario: perfil, saldo, cambio de contraseña, limites."""
+# Tests de Usuario: perfil, saldo, cambio de contraseña, limites.
 import json
-import pytest
-from conftest import log_test_data, PASSWORD_TEST, PASSWORD_TEST_NUEVA
+from conftest import log_test_data, PASSWORD_TEST_NUEVA
 
 
 class TestUsuarioPerfil:
 
     def test_obtener_usuario(self, client):
-        import base_datos, bcrypt
+        from datos import base_datos
+        import bcrypt
         bd = base_datos.bd
         pw = bcrypt.hashpw(b"test123", bcrypt.gensalt()).decode()
         bd._conexion.execute(
-            "INSERT OR IGNORE INTO usuarios (rut, nombre, password_hash, tipo_usuario, activo, verificado) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO usuarios (rut, nombre, password_hash, tipo_usuario, activo, verificado) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             ("55.666.777-8", "Juan", pw, "pasajero", 1, 1),
         )
         bd._conexion.execute(
-            "INSERT OR IGNORE INTO billetera (rut_usuario, saldo) VALUES (?, ?)",
+            "INSERT INTO billetera (rut_usuario, saldo) VALUES (%s, %s) ON CONFLICT DO NOTHING",
             ("55.666.777-8", 0.0),
         )
         bd._conexion.commit()
@@ -48,7 +48,6 @@ class TestUsuarioSaldo:
         assert json.loads(r.data)["saldo"] == 2500.0
 
     def test_saldo_sin_recarga(self, client, auth_headers):
-        """Saldo sin recarga debe ser 0."""
         headers, _ = auth_headers
         r = client.get("/api/saldo", headers=headers)
         log_test_data("saldo_sin_recarga",
@@ -58,7 +57,6 @@ class TestUsuarioSaldo:
         assert json.loads(r.data)["saldo"] == 0.0
 
     def test_saldo_acumula_recargas(self, client, auth_headers):
-        """Múltiples recargas acumulan saldo correctamente."""
         headers, _ = auth_headers
         client.post("/api/recarga/test", json={"monto": 3000}, headers=headers)
         client.post("/api/recarga/test", json={"monto": 2000}, headers=headers)
@@ -67,7 +65,7 @@ class TestUsuarioSaldo:
         saldo = json.loads(r.data)["saldo"]
         log_test_data("saldo_acumula_recargas",
             input_data={"recargas": [3000, 2000, 5000]},
-            expected={"saldo_total": 10000.0},
+            expected={"saldo": 10000.0},
             actual={"saldo": saldo})
         assert saldo == 10000.0
 
@@ -110,7 +108,6 @@ class TestUsuarioPassword:
         assert r.status_code == 400, f"Expected 400, got {r.status_code}: {json.loads(r.data)}"
 
     def test_password_nuevo_debil(self, client, auth_headers):
-        """Política: password_nuevo débil (sin mayúscula/especial) → 400."""
         headers, _ = auth_headers
         r = client.put("/api/usuario/password", json={
             "password_actual": "test123", "password_nuevo": "nueva456",
@@ -118,8 +115,8 @@ class TestUsuarioPassword:
         assert r.status_code == 400
 
 
+# PUT /api/usuario/perfil — edición de nombre desde la pantalla 'Mis Datos'.
 class TestUsuarioPerfilActualizar:
-    """PUT /api/usuario/perfil — edición de nombre desde la pantalla 'Mis Datos'."""
 
     def test_actualizar_nombre_ok(self, client, auth_headers):
         headers, _ = auth_headers
@@ -153,3 +150,22 @@ class TestUsuarioPerfilActualizar:
     def test_sin_token_rechazado(self, client):
         r = client.put("/api/usuario/perfil", json={"nombre": "Hacker"})
         assert r.status_code == 401
+
+
+class TestScanNotify:
+    """scan-notify/scan-check: regresión del NameError de _scan_events."""
+
+    def test_scan_notify_y_check(self, client, auth_headers):
+        headers, _ = auth_headers
+
+        r = client.post("/api/scan-notify", json={"rut": "11.111.111-1"}, headers=headers)
+        assert r.status_code == 200
+        assert json.loads(r.data)["exito"] is True
+
+        r = client.get("/api/scan-check/11.111.111-1")
+        assert r.status_code == 200
+        assert json.loads(r.data)["escaneado"] is True
+
+        # El evento se consume: el siguiente check ya no lo ve
+        r = client.get("/api/scan-check/11.111.111-1")
+        assert json.loads(r.data)["escaneado"] is False
