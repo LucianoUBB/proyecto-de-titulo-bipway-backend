@@ -6,21 +6,27 @@ API REST para el sistema de gestión de pagos y recaudación del transporte inte
 
 El flujo de cobro sigue el paradigma **pasajero emite → validador lee → backend procesa**:
 
-1. El **pasajero** genera QR o emite NFC (HCE) desde su app con su RUT.
-2. El **validador** (tablet del chofer) lee el QR con la cámara frontal o el NFC con el lector Kotlin nativo.
-3. El **backend** recibe el `rut_pasajero`, auto-detecta si es subida o bajada, calcula tarifa y procesa el cobro.
+1. El **pasajero** genera un código QR firmado desde su app con su RUT.
+2. El **validador** (tablet del chofer) lee el QR con la cámara frontal.
+3. El **backend** recibe la lectura, auto-detecta si es subida o bajada, calcula la tarifa y procesa el cobro.
 
 ## Stack
 
 - **Python 3.8+**
 - **Flask 3+** — Micro-framework web
-- **SQLite** — Base de datos embebida (modo WAL)
+- **PostgreSQL** — Base de datos en servidor (contenedor `db` vía Podman/Docker); las apps móviles usan SQLite local (sqflite) para operar sin red
 - **Fintoc API** — Pasarela de pagos (modo test)
 - **JWT** — Autenticación por tokens (24h pasajeros / 10h chofer, configurable)
 - **bcrypt** — Hashing de contraseñas
 - **Flask-Limiter** — Rate limiting
 - **fpdf2** — Generación de reportes PDF
-- **pyscard** — Comunicación con lector NFC ACR1552U IV (soporta HCE via CCID + USB OTG)
+
+## Novedades 1.2.0
+
+- **Recalibración de tarifa**: mínimo $2.000 hasta 10 km y ruta completa $4.800 (68,1 km), con factor de conversión de la matriz de nodos (0,8593).
+- **Suite de evidencia de tesis**: reportes con entrada/esperado/obtenido por prueba (`backend/pruebas/pytest_*.txt`).
+- **Purga NFC**: eliminado todo el código NFC del backend; el cobro es solo QR firmado.
+- **Reorganización de `api/`**: carpetas `datos/`, `rutas/` y `servicios/` con blueprints modulares.
 
 ## Novedades 1.1.0
 
@@ -28,21 +34,22 @@ El flujo de cobro sigue el paradigma **pasajero emite → validador lee → back
 - **Mensajes de logout exactos**: "Sesión iniciada en otro dispositivo" solo cuando otro login reemplazó la sesión; "Tu sesión expiró" cuando el token venció. Redirect al login siempre en 401.
 - **Diagnóstico AUTH_401**: cada 401 queda en log con código (`token_expirado` / `token_invalido` / `sesion_reemplazada`), RUT y path.
 - **Hardening SQLi en reportes**: fechas y años de querystring validados (formato AAAA-MM-DD / AAAA + calendario real) → 400 si no cumplen.
-- **Pentest SQL Injection**: auditoría de ~197 consultas + 8 técnicas de ataque mitigadas (ver `test_unitarios/test_sqli_pentest.py`).
-- **Suite completa**: 259 tests backend en verde.
+- **Pentest SQL Injection**: auditoría de ~197 consultas +8 técnicas de ataque mitigadas (ver `test_unitarios/test_sqli_pentest.py`).
+- **Suite completa**: 271 tests backend en verde.
 
 ## Sistema de deudas
 
 - **Checkout con saldo 0**: El sistema permite checkout sin saldo suficiente, creando una deuda.
 - **Contador de deudas**: Cada usuario tiene un contador que incrementa al crear deuda y se reduce al pagar.
-- **Bloqueo tras 3 deudas**: Usuarios con 3+ deudas no pueden iniciar sesión.
+- **Bloqueo tras3 deudas**: Usuarios con3+ deudas no pueden iniciar sesión.
 - **Lista de baneados descargable**: Endpoint `GET /tablet/usuarios-baneados` retorna IDs de usuarios baneados.
-- **Lógica de pago**: Pago total → contador a 0. Pago parcial → contador baja en 1.
+- **Lógica de pago**: Pago total → contador a0. Pago parcial → contador baja en1.
 
 ## Requisitos previos
 
-- Python 3.8 o superior
+- Python3.8 o superior
 - pip
+- PostgreSQL (local) o Podman/Docker (para el contenedor `db` del compose)
 
 ## Instalación
 
@@ -66,9 +73,30 @@ FINTOC_SECRET_KEY=sk_test_TU_KEY
 FINTOC_WEBHOOK_SECRET=whsec_TU_SECRET
 FINTOC_PUBLIC_URL=https://parra.chillan.ubiobio.cl/inter-ruta
 JWT_SECRET_KEY=tu_clave_secreta_larga
+DATABASE_URL=postgresql://postgres:TU_CLAVE@localhost:5432/bipway
+QR_HMAC_SECRET=valor_identico_al_compilado_en_las_apps
 ```
 
 > **NUNCA** commitear el archivo `.env` a repositorios.
+
+## Base de datos (PostgreSQL)
+
+```bash
+# Opción A: contenedor (desde la raíz del backend)
+podman-compose up -d db
+podman-compose exec -T db psql -U postgres -d bipway < migrar_fechas.sql
+
+# Opción B: PostgreSQL instalado localmente
+createdb bipway
+psql -U postgres -d bipway -f migrar_fechas.sql
+```
+
+## Sembrar datos de la ruta
+
+```bash
+# Desde la raíz del backend/
+python api/servicios/cargar_produccion.py   # crea admin, carga los180 nodos desde prototipo_dart/, buses y choferes
+```
 
 ## Ejecución
 
@@ -79,7 +107,7 @@ python app.py
 
 El servidor arranca en `http://0.0.0.0:5000` con `debug=False`.
 
-- **Swagger UI:** http://localhost:5000/docs
+- **Swagger UI:** http://localhost:5000/docs (requiere `SWAGGER_ENABLED=true` o `BIPWAY_TESTING=1` en `.env`)
 - **API Base:** http://localhost:5000/api
 
 ## Estructura del proyecto
@@ -88,29 +116,22 @@ El servidor arranca en `http://0.0.0.0:5000` con `debug=False`.
 backend/
 ├── api/
 │   ├── app.py                 # Entry point, configuración Flask, CORS, Swagger
-│   ├── config.py              # Variables de entorno y parámetros de tarifa
+│   ├── config.py              # Variables de entorno, tarifa y constantes de ruta
 │   ├── auth.py                # Generación y validación de tokens JWT
-│   ├── base_datos.py          # Capa de acceso a SQLite (CRUD completo)
 │   ├── models.py              # Dataclasses: Usuario, Billetera, Viaje, etc.
-│   ├── routes.py              # Endpoints: auth, usuarios, recargas, admin, nfc/read
-│   ├── viajes_routes.py       # Endpoints: viajes (subida/bajada), jornadas, sync, simulación, actividad
-│   ├── tablet_service.py      # Endpoints: tablet (QR, dirección, audit, buses)
-│   ├── fintoc_service.py      # Integración con Fintoc API + stand-in retry
-│   ├── reportes_routes.py     # Endpoints: reportes diarios JSON/PDF
-│   ├── limiter_config.py      # Configuración de rate limiting
-│   ├── nfc_reader.py          # Lector NFC ACR1552U IV (pyusb + CCID)
-│   ├── nfc_debug.py           # Debug de NFC
-│   ├── nfc_full_debug.py      # Debug completo de NFC
-│   ├── nfc_audit.py           # Auditoría NFC
-│   ├── cargar_produccion.py   # Carga de datos de producción
-│   ├── test_api.py            # Tests unitarios (pytest)
-│   ├── test_endpoints.py      # Tests de integración (requiere servidor)
-│   ├── simular_viajes.py      # Generador de datos de prueba
-│   └── requirements.txt       # Dependencias Python
-├── bipway.db                  # Base de datos SQLite (NO commitear)
-├── docs/                      # Documentación del proyecto
-├── logs/                      # Logs de ejecución
-└── .env                       # Variables de entorno (NO commitear)
+│   ├── requirements.txt       # Dependencias Python
+│   ├── datos/                 # Capa de acceso a datos (mixins sobre PostgreSQL)
+│   ├── rutas/                 # Blueprints: viajes, reportes, auth, usuarios, recargas, admin
+│   └── servicios/             # tablet, fintoc, email, limiter, patente, simular, cargar
+├── prototipo_dart/
+│   └── lib/nodos_data_chillan_yungay.dart   #180 checkpoints de la ruta (datos)
+├── test_unitarios/            # Suite pytest (271 tests)
+│   └── ejecutar_todos.py      # Runner interactivo
+├── migrar_fechas.sql          # Migración de columnas de fecha
+├── docker-compose.yml         # Servicios: app + db (PostgreSQL)
+├── Dockerfile
+├── .env.example               # Plantilla de variables de entorno
+└── .env                       # Variables reales (NO commitear)
 ```
 
 ## Endpoints principales
@@ -121,10 +142,13 @@ backend/
 |--------|------|-------------|------|------------|
 | POST | `/api/login/pasajero` | Login frontend (solo tabla usuarios) | No | 10/min |
 | POST | `/api/login/chofer` | Login validador (solo tabla personal) | No | 10/min |
-| POST | `/api/login` | Login legacy (backward compatible) | No | 10/min |
+| POST | `/api/logout` | Cerrar sesión (invalida session_id) | JWT | — |
 | POST | `/api/registro` | Registrar pasajero | No | 5/min |
+| POST | `/api/recuperar-password` | Solicitud de reset por correo | No | — |
+| POST | `/api/restablecer-password` | Nueva contraseña con token | No | — |
 | GET | `/api/usuario/<rut>` | Obtener datos de usuario | JWT | — |
 | PUT | `/api/usuario/password` | Cambiar contraseña | JWT | 5/min |
+| GET | `/api/usuario/perfil` | Perfil del usuario autenticado | JWT | — |
 
 ### Saldo y recargas
 
@@ -139,33 +163,32 @@ backend/
 | GET | `/api/recarga/pendientes` | Recargas pendientes (stand-in) | JWT | — |
 | POST | `/api/recarga/cancelar/<id>` | Cancelar recarga pendiente | JWT | — |
 
-### Viajes (nuevo paradigma: el validador envía `rut_pasajero`)
+### Viajes (el validador envía `rut_pasajero` o `user_id_pasajero`)
 
 | Método | Ruta | Descripción | Auth | Rate Limit |
 |--------|------|-------------|------|------------|
-| POST | `/api/viaje/subida` | Registrar subida (acepta `rut_pasajero`) | JWT | 5/min |
-| POST | `/api/viaje/bajada` | Registrar bajada (acepta `rut_pasajero`) | JWT | 5/min |
-| GET | `/api/viaje/activo` | Ver viaje activo del usuario autenticado | JWT | — |
-| GET | `/api/viaje/activo/<rut>` | Verificar viaje activo de un pasajero (validador) | JWT | — |
+| POST | `/api/viaje/subida` | Registrar subida | JWT | 5/min |
+| POST | `/api/viaje/bajada` | Registrar bajada (cobra complemento) | JWT | 5/min |
+| GET | `/api/viaje/activo/<identificador>` | Ver viaje activo por RUT o user_id | JWT | — |
 | POST | `/api/viaje/paso-nodo` | Incrementar contador de nodos | JWT | 60/min |
 | POST | `/api/viaje/paso-nodo-batch` | Registrar nodos para todos los viajes de un bus | JWT | 30/min |
 | GET | `/api/viaje/historial` | Historial de viajes | JWT | — |
 | POST | `/api/viaje/cerrar-terminal` | Cerrar viajes al llegar al terminal | JWT (chofer) | — |
 | POST | `/api/viaje/autocierre` | Cerrar viajes por timeout (solo admin) | JWT + Admin | — |
 
-### NFC y simulación
+### Simulación (demostración)
 
 | Método | Ruta | Descripción | Auth | Rate Limit |
 |--------|------|-------------|------|------------|
-| POST | `/api/nfc/read` | Procesar lectura NFC del ACR1552U IV (auto-detecta subida/bajada) | JWT | 30/min |
 | POST | `/api/simular/subida` | Crear viaje simulado (sin GPS real) | JWT | 5/min |
 | POST | `/api/simular/bajada` | Registrar bajada simulada (tramo directo) | JWT | 5/min |
+| POST | `/api/simular/tarifa` | Estimación de tarifa con la fórmula real | JWT | — |
 
 ### Chofer y jornadas
 
 | Método | Ruta | Descripción | Auth | Rate Limit |
 |--------|------|-------------|------|------------|
-| POST | `/api/chofer/jornada/iniciar` | Iniciar jornada del chofer (`direccion` opcional: IDA/VUELTA, default IDA) | JWT (chofer) | — |
+| POST | `/api/chofer/jornada/iniciar` | Iniciar jornada del chofer (`direccion` opcional: IDA/VUELTA) | JWT (chofer) | — |
 | POST | `/api/chofer/jornada/cerrar` | Cerrar jornada | JWT (chofer) | — |
 | GET | `/api/chofer/jornada/actual` | Estado de la jornada actual | JWT (chofer) | — |
 | POST | `/api/chofer/presencia` | Heartbeat: marca al chofer en línea para el panel admin | JWT (chofer) | — |
@@ -175,27 +198,37 @@ backend/
 
 | Método | Ruta | Descripción | Auth | Rate Limit |
 |--------|------|-------------|------|------------|
-| GET | `/api/tablet/buses` | Listar buses disponibles | JWT (chofer) | — |
-| POST | `/api/tablet/qr/generar` | Generar token QR | JWT (chofer) | — |
-| POST | `/api/tablet/qr/validar` | Validar token QR | JWT | — |
+| GET | `/api/tablet/buses` | Listar buses disponibles | JWT | — |
 | GET | `/api/tablet/actividad` | Verificar actividad reciente de un bus | JWT | — |
-| POST | `/api/tablet/direccion` | Seleccionar dirección | JWT (chofer) | — |
-| POST | `/api/tablet/iniciar-jornada` | Iniciar jornada (**persiste en BD** + estado_tablet) | JWT (chofer) | — |
-| POST | `/api/tablet/cerrar-jornada` | Cerrar jornada (**cierra en BD** + estado_tablet) | JWT (chofer) | — |
+| GET | `/api/tablet/datos-jornada` | Datos de la jornada para el panel | JWT | — |
+| GET | `/api/tablet/ruta-version/<ruta_id>` | Versión de la ruta (control de cambios) | JWT | — |
+| GET | `/api/tablet/usuarios-baneados` | Lista de usuarios con deuda excedida | JWT | — |
+| POST | `/api/scan-notify` | Aviso de escaneo (canal auxiliar) | JWT | — |
+| GET | `/api/scan-check/<rut>` | Estado del aviso de escaneo | JWT | — |
 
-### Sync offline, reportes y admin
+### Reportes
 
 | Método | Ruta | Descripción | Auth | Rate Limit |
 |--------|------|-------------|------|------------|
-| POST | `/api/sync/subir` | Sincronizar subidas offline | JWT | 30/min |
-| POST | `/api/sync/bajar` | Sincronizar bajas offline | JWT | 30/min |
-| POST | `/api/webhook/fintoc` | Webhook de Fintoc | HMAC | — |
+| GET | `/api/reportes/diario` | Recaudación diaria (JSON) | JWT + Admin | — |
+| GET | `/api/reportes/diario/pdf` | Reporte diario en PDF | JWT + Admin | — |
+| GET | `/api/reportes/diario/bus` | Recaudación diaria por bus | JWT + Admin | — |
+| GET | `/api/reportes/mensual/bus` | Recaudación mensual por bus | JWT + Admin | — |
+| GET | `/api/reportes/anual/bus` | Recaudación anual por bus | JWT + Admin | — |
+| GET | `/api/reportes/zonas` | Recaudación por zonas | JWT + Admin | — |
+
+### Webhook y administración
+
+| Método | Ruta | Descripción | Auth | Rate Limit |
+|--------|------|-------------|------|------------|
+| POST | `/api/webhook/fintoc` | Webhook de Fintoc (firma HMAC) | HMAC | — |
 | POST | `/api/admin/chofer` | Crear chofer | JWT + Admin | 10/min |
 | GET | `/api/admin/choferes` | Listar choferes | JWT + Admin | — |
-| GET | `/api/admin/personal` | Listar personal + jornada activa (patente, ruta, sentido, presencia) | JWT + Admin | — |
+| GET | `/api/admin/personal` | Listar personal + jornada activa | JWT + Admin | — |
 | POST | `/api/admin/personal` | Crear personal | JWT + Admin | 10/min |
 | PUT | `/api/admin/personal/<rut>` | Actualizar personal | JWT + Admin | 10/min |
 | DELETE | `/api/admin/personal/<rut>` | Eliminar personal | JWT + Admin | — |
+| GET/POST/PUT | `/api/admin/buses*` | Gestión de flota (crear, activar, desactivar) | JWT + Admin | — |
 | POST | `/api/admin/limpieza` | Ejecutar limpieza general | JWT + Admin | — |
 | POST | `/api/admin/recargas/reintentar` | Reintentar recargas pendientes | JWT + Admin | — |
 | GET | `/api/rutas` | Listar rutas | JWT | — |
@@ -212,100 +245,60 @@ backend/
 | POST | `/api/cuenta/suspender` | Suspender cuenta propia | JWT | — |
 | GET | `/api/cuenta/reactivar/<token>` | Reactivar cuenta (link en email) | No | — |
 
-Documentación completa de endpoints en `docs/GUIA_ENDPOINTS_COMPLETA.txt`.
-
-## Credenciales de prueba
+## Credenciales de prueba (fixtures de la suite)
 
 | Rol | RUT | Password | Origen |
 |-----|-----|----------|--------|
-| Admin | 00.000.000-0 | admin123 | Fixture INSERT (login no exige política) |
+| Admin | 00.000.000-0 | Admin1234 | Fixture INSERT (login no exige política) |
 | Pasajero | 11.111.111-1 | test123 | Fixture INSERT (login no exige política) |
 | Chofer | 99.999.999-9 | chofer123 | Fixture INSERT (login no exige política) |
 
-**Crear/editar cuentas por API o UI exige password fuerte** (min 6, 1 mayúscula, 1 minúscula, 1 número, 1 especial). Ejemplo válido: `Test123*`.
+**Crear/editar cuentas por API o UI exige password fuerte** (min6,1 mayúscula,1 minúscula,1 número,1 especial). Ejemplo válido: `Test123*`.
 
 ## Tests
 
-```bash
-cd backend/test_unitarios
+Requiere PostgreSQL con la base de pruebas disponible (las suites usan `DATABASE_URL` de `.env`).
 
-# Menú interactivo (recomendado)
+```bash
+# Desde backend/
+python -m pytest test_unitarios/ -q          # suite completa (271 tests)
+
+# Runner interactivo (subconjuntos, cobertura, un test puntual)
+cd test_unitarios
 python ejecutar_todos.py
 
-# CLI directo (sin menú)
-python ejecutar_todos.py auth viajes
-python ejecutar_todos.py --coverage
+# Un archivo / un test
 python ejecutar_todos.py --file test_auth.py
 python ejecutar_todos.py --test "test_unitarios/test_auth.py::TestRegistro::test_registro_ok"
-
-# pytest directo (desde backend/)
-cd ..
-python -m pytest test_unitarios/ -v --tb=long
-python -m pytest "test_unitarios/test_auth.py::TestRegistro::test_registro_ok" -v --tb=long
-python -m pytest test_unitarios/ -v --cov=api --cov-report=term-missing
-
-# Evidencias de tesis (12 tests: cobro por tramos + webhook Fintoc)
-cd test_unitarios
-python test_tesis_evidencias.py
-
-# Tests NFC (requiere hardware ACR1552U)
-cd ../test_nfc
-python ejecutar_nfc.py
 ```
 
-### Menú del runner (`ejecutar_todos.py`)
-
-| Opción | Qué corre |
-|--------|-----------|
-| 1 | Suite completa |
-| 2–8 | Subconjuntos (auth, usuario, admin, viajes, jornada/tablet, recaudación/deudas, tesis) |
-| 9 | Suite + cobertura % de `api/` |
-| 10 | Un archivo |
-| 11 | Un test puntual |
-
-Reportes: `backend/pruebas/RESUMEN_TESTS.txt`, `pytest_*.txt`, `cobertura_*.json`, `cobertura_html/`.
-
-### Debug en VSCode
-
-1. Abrir carpeta `backend/` en VSCode.
-2. Extensión **Python** (Microsoft) + **Pylance**.
-3. **Test Explorer** (icono de tests) → click en test → **Debug Test**.
-4. Breakpoint en `api/routes.py` (`_password_es_fuerte`) o en el test.
-5. Extensión **Coverage Gutters** para % por línea en el editor.
-
-### Archivos excluidos de la suite
-
-Las suites históricas que pytest no ejecutaba (`legacy_completo.py`, monolítica deprecada, y
-`integracion_endpoints.py`, script contra servidor vivo) fueron **retiradas del repositorio** con
-respaldo en el historial del usuario. El runner oficial de la suite viva (258 pruebas) es
-`test_unitarios/ejecutar_todos.py`.
+Reportes: `backend/pruebas/pytest_*.txt` (detalle entrada/esperado/obtenido por prueba), `RESUMEN_TESTS.txt`, `cobertura_*.json`.
 
 ### Pruebas de evidencia de tesis
 
-`test_tesis_evidencias.py` contiene 12 tests unitarios como evidencia formal:
+`test_tesis_evidencias.py` contiene11 tests unitarios como evidencia formal:
 
-- **Cobro por tramos** (7 tests): Calculo de tarifa con patron AAA
-- **Webhook Fintoc** (4 tests): Procesamiento de pagos con unittest.mock
-- **Integracion** (1 test): Flujo completo registro -> recarga -> verificacion
-
-Documento tecnico: `docs/EVIDENCIAS_PRUEBAS_UNITARIAS_TESIS_2026-09-17.txt`
+- **Cobro por tramos** (5 tests): cálculo de tarifa con patrón AAA, incluida la ruta completa $4.800
+- **Webhook Fintoc** (4 tests): procesamiento de pagos con unittest.mock
+- **Integración** (1 test): recarga completa con saldo
+- **Validación** (1 test): estimación de tarifa
 
 ## Modelo de datos
 
-El backend usa SQLite con las siguientes tablas principales:
+El backend usa **PostgreSQL** con las siguientes tablas principales:
 
 - **usuarios** — Pasajeros y admins (RUT, nombre, password_hash, activo, verificado)
-- **billetera** — Saldo 1:1 con usuarios
+- **billetera** — Saldo1:1 con usuarios
 - **personal** — Choferes (tabla separada de usuarios, con rol)
 - **buses** — Flota de vehículos
-- **rutas** — Rutas de transporte (Chillán–Yungay, etc.)
+- **rutas** — Rutas de transporte (Chillán–Yungay)
 - **recorrido** — Asociación bus-ruta
+- **checkpoints** —180 puntos GPS de la ruta (115 ciudad +65 ruta abierta)
 - **viajes** — Registro de subida/bajada con nodos_recorridos, rut_usuario, estado
 - **tarifa** — Costo calculado por viaje
 - **transaccion** — Movimientos financieros (con deduplicación)
 - **recarga** — Historial de recargas
 - **jornadas** — Turnos de choferes
-- **checkpoints** — 180 puntos GPS de la ruta (115 ciudad + 65 ruta abierta)
 - **estadisticas_usuario** — Viajes y tramos acumulados por usuario
 - **auditoria** — Log de acciones del sistema
 
@@ -313,113 +306,57 @@ El backend usa SQLite con las siguientes tablas principales:
 
 | Parámetro | Valor | Descripción |
 |-----------|-------|-------------|
-| `TARIFA_TOTAL_RUTA` | $4,800 CLP | Tarifa total viaje completo (variable única) |
-| `PRECIO_NODO_CIUDAD` | $7.27 CLP | Costo por nodo ciudad (125m) |
-| `PRECIO_NODO_ABIERTO` | $58.18 CLP | Costo por nodo ruta abierta (1km) |
-| `TARIFA_MINIMA` | $800 CLP | Cobro mínimo |
-| `UMBRAL_TRAMOS_MINIMOS` | 10 | Umbral de nodos para mínima |
-| `PUNTO_MEDIO_RUTA` | 90 | Nodo central IDA/VUELTA (~180 nodos totales) |
+| `TARIFA_TOTAL_RUTA` | $4.800 CLP | Tarifa de la ruta completa Chillán–Yungay (68,1 km) |
+| `TARIFA_MINIMA` | $2.000 CLP | Cobro mínimo hasta10 km (tarifario Buses Rayén) |
+| `TARIFA_KM_INICIAL` |10 km | Tramo cubierto por la mínima |
+| `TARIFA_KM_POSTERIOR` | ≈$48,19/km | ($4.800−$2.000)÷(68,1−10) |
+| `KM_MATRIZ_NODOS` |79,25 | Suma de pesos de la matriz (114 urbanos×0,125 +65 abiertos×1) |
+| `ESCALA` | ≈0,8593 |68,1 ÷79,25 — convierte unidades de matriz a km reales |
+| `PUNTO_MEDIO_RUTA` |90 | Nodo central IDA/VUELTA (180 nodos totales) |
 
-**Sistema de pricing diferenciado**: Los precios se derivan de `TARIFA_TOTAL_RUTA`:
-- `PRECIO_POR_KM = TARIFA_TOTAL_RUTA / 82.5` → $58.18
-- `PRECIO_NODO_ABIERTO = PRECIO_POR_KM`
-- `PRECIO_NODO_CIUDAD = PRECIO_POR_KM / 8` → $7.27
+**Modelo**: la distancia del viaje = `(nodos_ciudad×0,125 + nodos_abierto×1) × ESCALA` km reales; si `d ≤10` → tarifa mínima, si `d >10` → `2.000 +(d−10)×48,19`, redondeado a pesos enteros con techo (`a_enteros`). Precios derivados por nodo: ruta abierta ≈$41,41 · urbano ≈$5,18.
 
-**Precio dual**:
-- Simulación (`calcular_tarifa_simulacion`): plana `nodos × $58.18`.
-- Viaje real (`calcular_tarifa_diferenciada`): suma acumulada por tipo de nodo.
-- Ambos: `max(total, TARIFA_MINIMA)`.
-
-**Regla de extras de nodo** (0/1/1/2): el rango de nodos cobrados se expande
-1 nodo hacia afuera por cada extremo del viaje que caiga en nodo suelto
-(los terminales 1 y 180 no expanden). Cobro = tramos recorridos + 1 si la
-subida es en suelto + 1 si la bajada es en suelto:
-- Terminal→Terminal: +0 (viaje completo 1→180 = 179 nodos ≈ $4.610,91)
+**Regla de extras de nodo** (0/1/1/2): el rango de nodos cobrados se expande1 nodo hacia afuera por cada extremo del viaje que caiga en nodo suelto (los terminales1 y180 no expanden):
+- Terminal→Terminal: +0 (viaje completo1→180 =179 nodos = $4.800)
 - Terminal→nodo: +1 · nodo→Terminal: +1 · nodo→nodo: +2
 - Idéntico en ida y vuelta (depende solo del par de nodos).
-Implementado en `calcular_tarifa_diferenciada` (helper `es_terminal` en
-config.py), `simular_viajes.py` y el validador offline (`_obtenerTiposNodos`).
+
+Implementado en `calcular_tarifa_diferenciada` (helper `es_terminal` en `config.py`), `simular_viajes.py` y el validador offline (`fare_calculator.dart`).
 
 ## Mecanismos de protección
 
 ### Duplicados
 - **Transacciones**: `verificar_transaccion_duplicada()` detecta si el viaje ya fue cobrado.
-- **Validador QR/NFC**: Detección de duplicados en cliente — mismo RUT dentro de 10 segundos se ignora.
-- **Backend NFC**: El endpoint `nfc/read` verifica viaje activo para evitar cobros dobles.
+- **Validador QR**: Detección de duplicados en cliente — mismo RUT dentro de10 segundos se ignora.
+- **Bajada**: solo existe un viaje activo por pasajero; la bajada lo cierra definitivamente.
 
 ### Cooldown
-- **Validador QR**: 3 segundos de spinner + 2 segundos de resultado = 5 segundos totales.
-- **Validador NFC**: Mismo cooldown aplicado en la pantalla informativa.
-- **ACR1552U IV (nfc_reader.py)**: Cooldown configurable con `--cooldown` (default 5 segundos).
+- **Validador QR**:3 segundos de spinner +2 segundos de resultado =5 segundos totales.
 
 ### Auto-detección subida/bajada
-- El endpoint `nfc/read` y los endpoints `viaje/subida` y `viaje/bajada` verifican si el pasajero tiene viaje activo.
+- Los endpoints `viaje/subida` y `viaje/bajada` verifican si el pasajero tiene viaje activo.
 - Sin viaje activo → SUBIDA. Con viaje activo → BAJADA con cobro.
 - Todos los endpoints aceptan `user_id_pasajero` (numérico) y lo resuelven a RUT internamente.
 
 ## Seguridad
 
-- **JWT** — Autenticación por tokens (24h pasajeros / 10h chofer), usa user_id numérico (no expone RUT)
+- **JWT** — Autenticación por tokens (24h pasajeros /10h chofer), con `session_id` para invalidación en logout
 - **bcrypt** — Hashing de contraseñas (salt automático)
-- **Verificación de email** — Token UUID4 con expiración 24h, email vía Gmail SMTP
-- **Suspensión de cuenta** — Campo activo, reactivación por email con token 48h
-- **Brute-force persistente** — Tabla `login_attempts` en SQLite, bloqueo tras 5 intentos (5 min), protección dual por RUT + IP
+- **Verificación de email** — Token UUID4 con expiración24h, email vía Gmail SMTP
+- **Suspensión de cuenta** — Campo activo, reactivación por email con token48h
+- **Brute-force persistente** — Tabla `login_attempts` en la base de datos, bloqueo tras5 intentos (5 min), protección dual por RUT + IP
 - **Login solo RUT** — Solo acepta formato chileno XX.XXX.XXX-X, sin login por email
 - **Mensajes genéricos** — "Credenciales inválidas" para todos los errores de login (previene enumeración)
-- **Password fuerte en creación/edición** — Mínimo 6 caracteres + 1 mayúscula + 1 minúscula + 1 número + 1 carácter especial. Validado en UI (Flutter) y backend (`_password_es_fuerte`) en registro, crear chofer/personal, cambiar contraseña y editar personal. Login NO exige política.
+- **Password fuerte en creación/edición** — Mínimo6 caracteres +1 mayúscula +1 minúscula +1 número +1 carácter especial. Validado en UI (Flutter) y backend en registro, crear chofer/personal, cambiar contraseña y editar personal. Login NO exige política.
 - **Rate limiting** — Flask-Limiter en endpoints sensibles
-- **CORS** — Restringido a dominios específicos via `CORS_ORIGINS` en `.env`
-- **SQLite WAL** — Modo Write-Ahead Logging para concurrencia
-- **HMAC** — Firma de QRs con HMAC-SHA256 y timestamp UTC ISO 8601 (5 min expiración)
+- **CORS** — Restringido a dominios específicos vía `CORS_ORIGINS` en `.env`
+- **HMAC** — Firma de QRs con HMAC-SHA256 y timestamp UTC ISO8601 (5 min de expiración)
 - **Admin check** — Endpoint de recarga/test restringido a administradores
 - **debug=False** — Werkzeug debugger desactivado en producción
 - **Swagger deshabilitado** — Solo accesible con `BIPWAY_TESTING=1` o `SWAGGER_ENABLED=true`
 - **Credenciales en .env** — Variables de entorno para secrets (nunca hardcodeados)
 - **Auditoría** — Todas las acciones críticas se registran en tabla `auditoria`
 - **User ID numérico** — RUT solo se usa internamente en BD, no se expone en JWT ni responses
-
-## Lector NFC ACR1552U IV
-
-El backend incluye scripts para leer NFC del pasajero con el lector ACR1552U IV conectado por USB.
-
-### NFC entre teléfonos Android (principal)
-- El **Poco F7** (emisor/pasajero) emite HCE con datos BipWay.
-- El **Poco M6** (validador/chofer) lee con el lector Kotlin nativo.
-- La comunicación se realiza vía `IsoDep` y protocolo AID BipWay (`F0010203040506`).
-
-### ACR1552U IV (fallback para tablets sin NFC)
-- Funciona como fallback para tablets/baratos sin NFC integrado.
-- Usa protocolo CCID via USB bulk transfer (10-byte headers).
-- Soporta HCE de Android via Transparent Session (FF C2).
-- Driver: ACS WHQL nativo (NO WinUSB/Zadig).
-
-### Requisitos del ACR1552U IV
-- ACR1552U IV conectado por USB
-- `pip install pyusb libusb`
-- Driver ACS WHQL instalado (o pyscard + PC/SC service para PC/SC API)
-
-### Uso del ACR1552U IV
-```bash
-cd backend/api
-
-# Verificar que el lector está detectado
-python -c "from smartcard.System import readers; print(readers())"
-
-# Ejecutar el lector NFC
-python nfc_reader.py
-
-# Con opciones personalizadas
-python nfc_reader.py --bus-id 1 --ruta-id 1 --direccion IDA --cooldown 5
-```
-
-### Opciones del ACR1552U IV
-| Opción | Default | Descripción |
-|--------|---------|-------------|
-| `--bus-id` | 1 | ID del bus |
-| `--ruta-id` | 1 | ID de la ruta |
-| `--direccion` | IDA | Dirección (IDA/VUELTA) |
-| `--api-url` | http://localhost:5000/api | URL del backend |
-| `--cooldown` | 5 | Segundos entre lecturas |
 
 ## Despliegue con Docker/Podman
 
@@ -429,29 +366,34 @@ python nfc_reader.py --bus-id 1 --ruta-id 1 --direccion IDA --cooldown 5
 cd backend
 podman-compose build
 podman-compose up -d
-# Verificar
-curl http://localhost:5000/docs/
+# Verificar (el compose publica el8010; el5000 es interno del contenedor)
+curl http://localhost:8010/health
 ```
+
+> La API queda en `http://localhost:8010` (mapeo `8010:5000`). Para Swagger: `SWAGGER_ENABLED=true` en `.env` y visitar `http://localhost:8010/docs`.
 
 ### Servidor universitario (parra.chillan.ubiobio.cl)
 
-Cuenta: `podman-tesistas`. Guía completa en `DEPLOY.md`.
+Cuenta: `podman-tesistas`. Puertos asignados por correo (usar SOLO los asignados).
 
 ```bash
 # Subir archivos por SFTP (WinSCP o FileZilla)
-# Host: parra.chillan.ubiobio.cl | User: podman-tesistas | Puerto: 22
+# Host: parra.chillan.ubiobio.cl | User: podman-tesistas | Puerto:22
 
 # Conectarse por SSH
-ssh -p 22 podman-tesistas@parra.chillan.ubiobio.cl
+ssh -p22 podman-tesistas@parra.chillan.ubiobio.cl
 cd ~/backendFinal
 mkdir -p data logs
+
+# Backup antes de actualizar
+cp -r api api_backup_$(date +%Y%m%d) && cp .env .env_backup_$(date +%Y%m%d)
 
 # Levantar
 podman-compose build
 podman-compose up -d
 
 # Verificar
-curl http://localhost:5000/docs/
+curl http://localhost:8010/health
 ```
 
 La app queda visible en: `http://parra.chillan.ubiobio.cl:<puerto_asignado>`
@@ -460,4 +402,4 @@ La app queda visible en: `http://parra.chillan.ubiobio.cl:<puerto_asignado>`
 
 ## Licencia
 
-Proyecto de tesis — Universidad del Bío-Bío, 2026.
+Proyecto de tesis — Universidad del Bío-Bío,2026.

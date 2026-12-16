@@ -33,12 +33,12 @@ class TestTarifaPorTramos:
         from conftest import cargar_matriz_real
         from rutas.viajes_routes import calcular_tarifa_diferenciada
 
-        # Matriz real (180 nodos): 1..179 recorridos (180 = terminal, fin exclusivo)
+        # Matriz real (180 nodos):1..179 recorridos (180 = terminal Yungay, fin exclusivo)
         cargar_matriz_real(1)
         tarifa_final = calcular_tarifa_diferenciada(1, 180, 1)
 
         log_test_data("tarifa_viaje_completo",
-            input_data={"subida": 1, "bajada": 180, "matriz": "180 nodos reales (114 ciudad + 65 abierto en1..179)"},
+            input_data={"subida": 1, "bajada": 180, "matriz": "180 nodos reales (terminal Yungay)"},
             expected={"tarifa": config.TARIFA_TOTAL_RUTA},
             actual={"tarifa": tarifa_final})
         assert tarifa_final == config.TARIFA_TOTAL_RUTA, \

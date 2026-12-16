@@ -128,7 +128,7 @@ class TestSimulacion:
     def test_sim_bajada_larga(self, client, auth_headers):
         from conftest import cargar_matriz_real
         headers, _ = auth_headers
-        # Matriz real: ruta completa1→180 = $4.800 (2000 en subida +2800 en bajada)
+        # Matriz real: ruta completa1→180 (terminal Yungay) = $4.800 (2000 en subida +2800 en bajada)
         cargar_matriz_real(1)
         client.post("/api/recarga/test", json={"monto": 50000}, headers=headers)
         client.post("/api/simular/subida", json={
@@ -171,7 +171,7 @@ class TestSimularTarifaEstimada:
             "nodo_subida": 1, "nodo_bajada": 20, "ruta_id": 99,
         }, headers=headers)
         d = json.loads(r.data)
-        # 1 terminal → inicio 1; 20 suelto → fin 21 →20 unidades × ESCALA ≈17.19 km → tramo:2000 +7.19 ×48.19 =2346.3 → techo2347
+        #1 terminal → inicio1;20 suelto → fin21 →20 unidades × ESCALA ≈17.19 km → tramo:2000 +7.19 ×48.19 =2346.3 → techo2347
         log_test_data("simular_tarifa_estimada",
             input_data={"subida": 1, "bajada": 20, "ruta_id": 99},
             expected={"status": 200, "tarifa": 2347, "tipo": "int"},
